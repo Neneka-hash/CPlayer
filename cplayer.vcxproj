@@ -52,7 +52,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
-      <AdditionalDependencies>user32.lib;gdi32.lib;comctl32.lib;comdlg32.lib;shell32.lib;ole32.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>user32.lib;gdi32.lib;msimg32.lib;comctl32.lib;comdlg32.lib;shell32.lib;ole32.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <MergeSections>.rdata=.text</MergeSections>
     </Link>
     <Manifest>
@@ -65,6 +65,8 @@
     <ClCompile Include="playlist.c" />
     <ClCompile Include="audio_decode.c" />
     <ClCompile Include="audio_waveout.c" />
+    <ClCompile Include="tag_reader.c" />
+    <ClCompile Include="tag_cache.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="mp_player.h" />
@@ -72,6 +74,8 @@
     <ClInclude Include="playlist.h" />
     <ClInclude Include="audio_decode.h" />
     <ClInclude Include="audio_waveout.h" />
+    <ClInclude Include="tag_reader.h" />
+    <ClInclude Include="tag_cache.h" />
     <ClInclude Include="dr_flac.h" />
     <ClInclude Include="dr_wav.h" />
     <ClInclude Include="minimp3.h" />

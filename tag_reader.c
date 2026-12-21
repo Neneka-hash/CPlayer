@@ -42,6 +42,13 @@ static uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
+/* 读取 ID3 的 synchsafe 整数（每字节 7 位有效） */
+static size_t rd_syncsafe(const uint8_t *p) {
+    return ((size_t)(p[0] & 0x7F) << 21) |
+           ((size_t)(p[1] & 0x7F) << 14) |
+           ((size_t)(p[2] & 0x7F) << 7)  |
+            (size_t)(p[3] & 0x7F);
+}
 
 /* ---- string conversion helpers --------------------------------------- */
 /* 将 UTF-8 字节序列（无需 NUL 结尾）转换为 NUL 结尾的 wchar_t* 字符串 */
@@ -191,77 +198,68 @@ static wchar_t *decode_id3_text(const uint8_t *data, size_t length) {
     }
 }
 
-/* 解析 ID3v2.3 / 2.4 标签头部（buf 以 "ID3" 开头）。
- * 遍历所有帧，提取 TIT2（标题）、TPE1（艺术家）、TALB（专辑）三个文本帧。
- * 仅填充 out 中仍为 NULL 的字段，允许后续 ID3v1 降级补充。 */
-static void parse_id3v2(const uint8_t *buf, size_t buf_size, TagInfo *out) {
-    if (buf_size < 10 || memcmp(buf, "ID3", 3) != 0) return;
-    uint8_t ver_major = buf[3];
-    uint8_t flags     = buf[5];
-    /* Tag size is synchsafe (7 bits per byte). */
-    size_t tag_size = ((size_t)(buf[6] & 0x7F) << 21) |
-                      ((size_t)(buf[7] & 0x7F) << 14) |
-                      ((size_t)(buf[8] & 0x7F) << 7)  |
-                       (size_t)(buf[9] & 0x7F);
-    size_t pos = 10;
+/* 流式解析 ID3v2.3 / 2.4 标签：逐帧读取 10 字节帧头，只把需要的文本帧
+ * （TIT2 / TPE1 / TALB）读入内存，其余帧（常见的是几 MB 的内嵌封面 APIC）
+ * 直接 seek 跳过。这样无论标签多大、封面帧排在第几位都能找到文本帧；
+ * 之前只扫描文件头部 64KB，遇到大封面或封面排在前面的文件就会丢掉全部
+ * 文本标签。仅填充 out 中仍为 NULL 的字段，允许后续 ID3v1 降级补充。 */
+static void parse_id3v2_file(const wchar_t *path, TagInfo *out) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    uint8_t hdr[10];
+    if (fread(hdr, 1, 10, f) != 10 || memcmp(hdr, "ID3", 3) != 0) {
+        fclose(f);
+        return;
+    }
+    uint8_t ver   = hdr[3];
+    uint8_t flags = hdr[5];
+    if (ver < 3 || ver > 4) {   /* ID3v2.2 uses 3-byte frame ids: unsupported */
+        fclose(f);
+        return;
+    }
+    int64_t tag_end = 10 + (int64_t)rd_syncsafe(hdr + 6);
+    int64_t pos = 10;
 
-    /* Skip extended header if present.
-     * pos is clamped to buf_size afterwards: ext is attacker-controlled and
-     * an unbounded pos += ext could wrap size_t on a 32-bit build and let
-     * the frame loop read out of bounds. */
-    if (flags & 0x40) {
-        if (ver_major == 4) {
-            if (buf_size < 14) return;
-            /* v2.4 extended header size is synchsafe and includes itself. */
-            size_t ext = ((size_t)(buf[10] & 0x7F) << 21) |
-                         ((size_t)(buf[11] & 0x7F) << 14) |
-                         ((size_t)(buf[12] & 0x7F) << 7)  |
-                          (size_t)(buf[13] & 0x7F);
-            pos += ext;
+    if (flags & 0x40) {         /* extended header */
+        uint8_t ext[4];
+        if (fread(ext, 1, 4, f) != 4) { fclose(f); return; }
+        if (ver == 4) {
+            /* v2.4: synchsafe size, includes the size field itself. */
+            int64_t esz = (int64_t)rd_syncsafe(ext);
+            if (esz < 4) { fclose(f); return; }
+            pos += esz;
         } else {
-            if (buf_size < 14) return;
-            /* v2.3 extended header size is 4-byte BE, excludes itself. */
-            size_t ext = rd_be32(buf + 10);
-            pos += 4 + ext;
+            /* v2.3: 4-byte BE size, excludes the size field itself. */
+            pos += 4 + (int64_t)rd_be32(ext);
         }
-        if (pos > buf_size) return;   /* malformed / hostile header */
+        if (pos > tag_end) { fclose(f); return; }
     }
 
-    size_t end = 10 + tag_size;
-    if (end > buf_size) end = buf_size;
+    while (pos + 10 <= tag_end) {
+        if (_fseeki64(f, pos, SEEK_SET) != 0) break;
+        uint8_t fh[10];
+        if (fread(fh, 1, 10, f) != 10) break;
+        if (fh[0] == 0) break;  /* padding */
+        int64_t fsize = (ver == 4) ? (int64_t)rd_syncsafe(fh + 4)
+                                   : (int64_t)rd_be32(fh + 4);
+        int64_t data_pos = pos + 10;
+        if (fsize < 0 || fsize > tag_end - data_pos) break;
 
-    while (pos + 10 <= end) {
-        char id[5] = {0};
-        memcpy(id, buf + pos, 4);
-        if (id[0] == 0) break;  /* padding */
+        wchar_t **slot = NULL;
+        if (!out->title  && memcmp(fh, "TIT2", 4) == 0)      slot = &out->title;
+        else if (!out->artist && memcmp(fh, "TPE1", 4) == 0) slot = &out->artist;
+        else if (!out->album  && memcmp(fh, "TALB", 4) == 0) slot = &out->album;
 
-        size_t frame_size;
-        if (ver_major == 4) {
-            /* v2.4 frame size is synchsafe. */
-            frame_size = ((size_t)(buf[pos + 4] & 0x7F) << 21) |
-                         ((size_t)(buf[pos + 5] & 0x7F) << 14) |
-                         ((size_t)(buf[pos + 6] & 0x7F) << 7)  |
-                          (size_t)(buf[pos + 7] & 0x7F);
-        } else {
-            /* v2.3 frame size is 4-byte BE. */
-            frame_size = rd_be32(buf + pos + 4);
+        if (slot && fsize > 0 && fsize <= (1 << 20)) {
+            uint8_t *fb = (uint8_t *)malloc((size_t)fsize);
+            if (fb && fread(fb, 1, (size_t)fsize, f) == (size_t)fsize)
+                *slot = decode_id3_text(fb, (size_t)fsize);
+            free(fb);
         }
-        size_t data_start = pos + 10;
-        /* Guard against size_t wraparound: data_start + frame_size can wrap
-         * on a 32-bit build when frame_size is near 0xFFFFFFFF, which would
-         * defeat this bound check and let decode_id3_text read out of bounds. */
-        if (frame_size > end - data_start) break;
-
-        if (frame_size > 0) {
-            if (memcmp(id, "TIT2", 4) == 0 && !out->title)
-                out->title = decode_id3_text(buf + data_start, frame_size);
-            else if (memcmp(id, "TPE1", 4) == 0 && !out->artist)
-                out->artist = decode_id3_text(buf + data_start, frame_size);
-            else if (memcmp(id, "TALB", 4) == 0 && !out->album)
-                out->album = decode_id3_text(buf + data_start, frame_size);
-        }
-        pos = data_start + frame_size;
+        pos = data_pos + fsize;
+        if (out->title && out->artist && out->album) break;
     }
+    fclose(f);
 }
 
 /* 解析 ID3v1 尾部标签（128 字节，以 "TAG" 开头）。
@@ -414,90 +412,178 @@ static void parse_vorbis_comment(const uint8_t *data, size_t length,
 }
 
 /* ---- FLAC parsing ---------------------------------------------------- */
-/* 解析 FLAC 文件格式：以 "fLaC" 魔数开头，遍历元数据块。
+/* 以流式方式遍历 FLAC 元数据块（"fLaC" + 若干 [4 字节块头 + 块体]）。
  * - STREAMINFO（类型 0）：提取采样率、声道数、总样本数，计算精确时长
- * - Vorbis Comment（类型 4）：提取标签字段
- * 最后根据文件大小和时长推算平均比特率。 */
-static void parse_flac(const uint8_t *buf, size_t buf_size, TagInfo *out) {
-    if (buf_size < 8 || memcmp(buf, "fLaC", 4) != 0) return;
-    size_t pos = 4;
+ * - Vorbis Comment（类型 4）：提取标签字段（读入内存后解析，上限 8 MB）
+ * - 其余块（PICTURE / PADDING / ...）：只按块长 seek 跳过
+ * 元数据块顺序任意，内嵌封面（PICTURE）常达数 MB 且可能排在 VORBIS_COMMENT
+ * 之前，所以不能只靠固定 64 KB 的头部缓冲——之前那种做法会让带封面的
+ * FLAC 文件标签全部丢失。最后根据文件大小和时长推算平均比特率。 */
+static void parse_flac_file(const wchar_t *path, TagInfo *out) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    uint8_t magic[4];
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "fLaC", 4) != 0) {
+        fclose(f);
+        return;
+    }
     int got_streaminfo = 0;
 
-    while (pos + 4 <= buf_size) {
-        uint8_t  hdr        = buf[pos];
-        int      block_type = hdr & 0x7F;
-        int      is_last    = (hdr >> 7) & 1;
-        uint32_t block_len  = ((uint32_t)buf[pos + 1] << 16) |
-                              ((uint32_t)buf[pos + 2] << 8)  |
-                               (uint32_t)buf[pos + 3];
-        pos += 4;
-        if (pos + block_len > buf_size) break;
+    for (;;) {
+        uint8_t bh[4];
+        if (fread(bh, 1, 4, f) != 4) break;
+        int      is_last = (bh[0] >> 7) & 1;
+        int      type    = bh[0] & 0x7F;
+        uint32_t len     = ((uint32_t)bh[1] << 16) |
+                           ((uint32_t)bh[2] << 8)  |
+                            (uint32_t)bh[3];
+        int ok = 1;
 
-        if (block_type == 0 && !got_streaminfo && block_len >= 18) {
-            /* STREAMINFO: skip 10 bytes of min/max block + frame sizes. */
-            const uint8_t *si = buf + pos;
-            uint32_t sr   = ((uint32_t)si[10] << 12) |
-                            ((uint32_t)si[11] << 4)  |
-                            ((uint32_t)si[12] >> 4);
-            int chan       = ((si[12] >> 1) & 0x7) + 1;
-            uint64_t total = ((uint64_t)(si[13] & 0x0F) << 32) |
-                             ((uint64_t)si[14] << 24) |
-                             ((uint64_t)si[15] << 16) |
-                             ((uint64_t)si[16] << 8)  |
-                              (uint64_t)si[17];
-            out->sample_rate = (int)sr;
-            out->channels    = chan;
-            if (sr > 0) out->duration = (double)total / sr;
-            got_streaminfo = 1;
-        } else if (block_type == 4) {
-            parse_vorbis_comment(buf + pos, block_len, out);
+        if (type == 0) {                 /* STREAMINFO */
+            if (len >= 34) {
+                uint8_t si[34];
+                if (fread(si, 1, 34, f) == 34) {
+                    if (!got_streaminfo) {
+                        uint32_t sr   = ((uint32_t)si[10] << 12) |
+                                        ((uint32_t)si[11] << 4)  |
+                                        ((uint32_t)si[12] >> 4);
+                        int chan       = ((si[12] >> 1) & 0x7) + 1;
+                        uint64_t total = ((uint64_t)(si[13] & 0x0F) << 32) |
+                                         ((uint64_t)si[14] << 24) |
+                                         ((uint64_t)si[15] << 16) |
+                                         ((uint64_t)si[16] << 8)  |
+                                          (uint64_t)si[17];
+                        out->sample_rate = (int)sr;
+                        out->channels    = chan;
+                        if (sr > 0) out->duration = (double)total / sr;
+                        got_streaminfo = 1;
+                    }
+                    if (len > 34 &&
+                        _fseeki64(f, (int64_t)(len - 34), SEEK_CUR) != 0)
+                        ok = 0;
+                } else {
+                    ok = 0;
+                }
+            } else {
+                ok = 0;
+            }
+        } else if (type == 4) {          /* VORBIS_COMMENT */
+            if (len > 0) {
+                if (len <= (8u << 20)) {
+                    uint8_t *blk = (uint8_t *)malloc(len);
+                    if (blk && fread(blk, 1, len, f) == len)
+                        parse_vorbis_comment(blk, len, out);
+                    else
+                        ok = 0;
+                    free(blk);
+                } else if (_fseeki64(f, (int64_t)len, SEEK_CUR) != 0) {
+                    ok = 0;
+                }
+            }
+        } else {                         /* PICTURE / PADDING / ... : skip */
+            if (len > 0 && _fseeki64(f, (int64_t)len, SEEK_CUR) != 0)
+                ok = 0;
         }
 
-        pos += block_len;
-        if (is_last) break;
+        if (!ok || is_last) break;
+        if (got_streaminfo && out->title && out->artist && out->album)
+            break;                       /* everything we need is already found */
     }
+    fclose(f);
     /* Bitrate = file_size * 8 / duration. */
     if (out->duration > 0 && out->file_size > 0)
         out->bitrate = (int)((double)out->file_size * 8.0 / out->duration / 1000.0);
 }
 
 /* ---- OGG / Vorbis parsing -------------------------------------------- */
-/* 解析 OGG Vorbis 文件：遍历 Ogg 页面，读取前两个包头数据包。
- * - 数据包 0（Identification）：提取声道数和采样率
- * - 数据包 1（Comment）：提取标签字段
+/* 流式解析 OGG Vorbis 文件，按 Ogg 页面 + lacing 表重组前两个逻辑数据包：
+ *   数据包 0（Identification）：提取声道数和采样率
+ *   数据包 1（Comment）：提取标签字段（可跨多个页面，累计上限 8 MB）
+ * 之前的实现把"每一页"当作一个数据包，注释头一旦因为内嵌封面等大字段
+ * 跨页，后半段标签（甚至整包）就会被截断丢失。现在按段长 255 续包、
+ * 小于 255 结包的规则跨页拼接，读到注释包完整为止。
  * 时长和比特率在 tag_read() 中通过读取文件尾部的最后一页补齐
  * （见 ogg_duration_from_tail）。 */
-static void parse_ogg(const uint8_t *buf, size_t buf_size, TagInfo *out) {
-    size_t pos = 0;
-    int packet_idx = 0;
+static void parse_ogg_file(const wchar_t *path, TagInfo *out) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    const size_t PKT_MAX = 8u << 20;   /* cap for one accumulated packet */
+    uint8_t  ph[27];
+    uint8_t  lac[255];
+    uint8_t *pkt = NULL;
+    size_t   pkt_len = 0, pkt_cap = 0;
+    int      overflow = 0;
+    int      packet_idx = 0;
+    int      finished = 0;
 
-    while (pos + 27 <= buf_size) {
-        if (memcmp(buf + pos, "OggS", 4) != 0) break;
-        uint8_t segs = buf[pos + 26];
-        if (pos + 27 + segs > buf_size) break;
+    while (!finished) {
+        if (fread(ph, 1, 27, f) != 27) break;
+        if (memcmp(ph, "OggS", 4) != 0 || ph[4] != 0) break;
+        int segs = ph[26];
+        if (segs > 0 && fread(lac, 1, (size_t)segs, f) != (size_t)segs) break;
 
-        size_t payload_size = 0;
-        for (int i = 0; i < segs; i++)
-            payload_size += buf[pos + 27 + i];
-        size_t payload_start = pos + 27 + segs;
-        if (payload_start + payload_size > buf_size) break;
-
-        const uint8_t *payload = buf + payload_start;
-        if (packet_idx == 0 && payload_size >= 30 &&
-            payload[0] == 1 && memcmp(payload + 1, "vorbis", 6) == 0) {
-            /* Identification header: channels at byte 11, sample_rate LE32 at 12. */
-            out->channels    = payload[11];
-            out->sample_rate = (int)rd_le32(payload + 12);
-        } else if (packet_idx == 1 && payload_size >= 7 &&
-                   payload[0] == 3 && memcmp(payload + 1, "vorbis", 6) == 0) {
-            /* Comment header: skip packet_type byte + "vorbis" magic (7 bytes). */
-            parse_vorbis_comment(payload + 7, payload_size - 7, out);
+        for (int s = 0; s < segs && !finished; s++) {
+            size_t n = lac[s];
+            if (n > 0) {
+                if (packet_idx <= 1 && !overflow) {
+                    if (pkt_len + n > PKT_MAX) {
+                        overflow = 1;
+                        if (_fseeki64(f, (int64_t)n, SEEK_CUR) != 0) {
+                            finished = 1;
+                            break;
+                        }
+                    } else {
+                        if (pkt_len + n > pkt_cap) {
+                            size_t ncap = pkt_cap ? pkt_cap * 2 : 4096;
+                            while (ncap < pkt_len + n) ncap *= 2;
+                            if (ncap > PKT_MAX) ncap = PKT_MAX;
+                            uint8_t *np = (uint8_t *)realloc(pkt, ncap);
+                            if (!np) {
+                                overflow = 1;
+                                if (_fseeki64(f, (int64_t)n, SEEK_CUR) != 0)
+                                    finished = 1;
+                            } else {
+                                pkt = np;
+                                pkt_cap = ncap;
+                            }
+                        }
+                        if (!overflow) {
+                            if (fread(pkt + pkt_len, 1, n, f) != n) {
+                                finished = 1;
+                                break;
+                            }
+                            pkt_len += n;
+                        }
+                    }
+                } else {
+                    if (_fseeki64(f, (int64_t)n, SEEK_CUR) != 0) {
+                        finished = 1;
+                        break;
+                    }
+                }
+            }
+            if (n < 255) {                 /* a lacing value < 255 ends a packet */
+                if (packet_idx == 0) {
+                    if (!overflow && pkt_len >= 30 && pkt[0] == 1 &&
+                        memcmp(pkt + 1, "vorbis", 6) == 0) {
+                        out->channels    = pkt[11];
+                        out->sample_rate = (int)rd_le32(pkt + 12);
+                    }
+                } else if (packet_idx == 1) {
+                    if (!overflow && pkt_len >= 7 && pkt[0] == 3 &&
+                        memcmp(pkt + 1, "vorbis", 6) == 0)
+                        parse_vorbis_comment(pkt + 7, pkt_len - 7, out);
+                    finished = 1;
+                }
+                packet_idx++;
+                pkt_len = 0;
+                overflow = 0;
+                if (!finished && packet_idx > 1) finished = 1;
+            }
         }
-
-        pos = payload_start + payload_size;
-        packet_idx++;
-        if (packet_idx >= 2) break;
     }
+    free(pkt);
+    fclose(f);
 }
 
 /* 从文件尾部缓冲向前定位最后一个有效 Ogg 页面，读取其 granule position
@@ -546,30 +632,35 @@ static void parse_wav(const uint8_t *buf, size_t buf_size, TagInfo *out) {
     if (buf_size < 12 || memcmp(buf, "RIFF", 4) != 0 ||
         memcmp(buf + 8, "WAVE", 4) != 0) return;
 
+    uint32_t byte_rate = 0;
     size_t pos = 12;
     while (pos + 8 <= buf_size) {
         char chunk_id[5] = {0};
         memcpy(chunk_id, buf + pos, 4);
         uint32_t chunk_size = rd_le32(buf + pos + 4);
         size_t data_start = pos + 8;
+
+        /* The audio payload is normally far larger than the bounded header
+         * window (64 KB covers well under a second of CD-quality PCM). Only
+         * the chunk header is needed for the duration, so handle `data`
+         * before the "chunk fits in the buffer" check - otherwise parsing
+         * stopped here and almost every WAV reported duration 0. */
+        if (memcmp(chunk_id, "data", 4) == 0) {
+            if (byte_rate > 0)
+                out->duration = (double)chunk_size / (double)byte_rate;
+            break;   /* nothing after `data` is reachable through the buffer */
+        }
         /* Wrap-safe: on 32-bit builds data_start + chunk_size could overflow
          * a size_t and slip past the bound check. */
         if (chunk_size > buf_size - data_start) break;
 
         if (memcmp(chunk_id, "fmt ", 4) == 0 && chunk_size >= 16) {
-            uint16_t chan      = rd_le16(buf + data_start + 2);
-            uint32_t sr        = rd_le32(buf + data_start + 4);
-            uint32_t byte_rate = rd_le32(buf + data_start + 8);
+            uint16_t chan = rd_le16(buf + data_start + 2);
+            uint32_t sr   = rd_le32(buf + data_start + 4);
+            byte_rate     = rd_le32(buf + data_start + 8);
             out->channels    = chan;
             out->sample_rate = (int)sr;
             if (byte_rate > 0) out->bitrate = (int)(byte_rate * 8 / 1000);
-        } else if (memcmp(chunk_id, "data", 4) == 0) {
-            /* Duration = data_size / byte_rate. byte_rate = bitrate * 1000 / 8. */
-            if (out->bitrate > 0) {
-                double byte_rate = (double)out->bitrate * 1000.0 / 8.0;
-                if (byte_rate > 0)
-                    out->duration = (double)chunk_size / byte_rate;
-            }
         } else if (memcmp(chunk_id, "LIST", 4) == 0 && chunk_size >= 4 &&
                    memcmp(buf + data_start, "INFO", 4) == 0) {
             /* INFO sub-chunks: INAM (title) / IART (artist) / IPRD (album). */
@@ -619,15 +710,11 @@ int tag_read(const wchar_t *path, int format, TagInfo *out) {
 
     switch (format) {
     case 1: {  /* FMT_MP3 */
-        parse_id3v2(hdr, hdr_size, out);
+        parse_id3v2_file(path, out);
         /* ID3v2 标签总字节数（10 头 + 标签体 + 可选 footer）。 */
         size_t id3_total = 0;
         if (hdr_size >= 10 && memcmp(hdr, "ID3", 3) == 0) {
-            size_t id3sz = ((size_t)(hdr[6] & 0x7F) << 21) |
-                           ((size_t)(hdr[7] & 0x7F) << 14) |
-                           ((size_t)(hdr[8] & 0x7F) << 7)  |
-                            (size_t)(hdr[9] & 0x7F);
-            id3_total = 10 + id3sz;
+            id3_total = 10 + rd_syncsafe(hdr + 6);
             if (hdr[5] & 0x10) id3_total += 10;  /* footer */
         }
         int br = 0, sr = 0, ch = 0;
@@ -653,10 +740,10 @@ int tag_read(const wchar_t *path, int format, TagInfo *out) {
         }
         break;
     }
-    case 2:  parse_flac(hdr, hdr_size, out); break;  /* FMT_FLAC */
+    case 2:  parse_flac_file(path, out); break;      /* FMT_FLAC */
     case 3:  parse_wav (hdr, hdr_size, out); break;  /* FMT_WAV  */
     case 4: {                                        /* FMT_OGG  */
-        parse_ogg(hdr, hdr_size, out);
+        parse_ogg_file(path, out);
         /* OGG 的精确时长记录在最后一个页面的 granule position 中，头部
          * 解析不到；读取文件尾部补齐时长，并推算平均比特率。 */
         if (out->sample_rate > 0 && out->file_size > 0) {

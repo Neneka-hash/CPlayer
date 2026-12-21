@@ -652,7 +652,7 @@ static const LangStrings LANG_ES_STRINGS = {
     L"Guardado M3U: %s",
     /* Labels */
     L"Volumen: %d%%",
-    L"Lista vac\x00eda \x2014 arrastra archivos de audio aqu\x00ed o usa el men\x00fa Archivo",
+    L"Lista vac\x00ed" L"a \x2014 arrastra archivos de audio aqu\x00ed o usa el men\x00fa Archivo",
     /* Dialogs */
     L"Acerca de CPlayer",
     L"CPlayer - Reproductor de m\x00fasica local ultraligero\n"
@@ -663,7 +663,7 @@ static const LangStrings LANG_ES_STRINGS = {
     L"Error al guardar M3U.",
     L"Error al registrar la clase de ventana",
     L"Error al crear la ventana",
-    L"Error al asignar el b\x00fafer de audio",
+    L"Error al asignar el b\x00fa" L"fer de audio",
     L"Error al iniciar el hilo de audio",
     L"CPlayer", L"CPlayer",
     L"Índice de pista no válido",
@@ -746,7 +746,7 @@ static const LangStrings LANG_FR_STRINGS = {
     L"Tous les fichiers (*.*)\0*.*\0\0",
     /* ListView columns */
     L"Titre", L"Artiste", L"Album", L"Dur\x00e9" L"e",
-    L"D\x00e9bit binaire", L"Format", L"Taille",
+    L"D\x00e9" L"bit binaire", L"Format", L"Taille",
 };
 
 /* Japanese language pack. */
@@ -1380,8 +1380,7 @@ void ui_refresh_playlist(void)
      * column and produced a horizontal scrollbar. */
     ui_layout();
 
-    /* cur_index 由解码线程持锁写入，UI 线程读取同样要持锁——
-     * 无锁读是正式的数据竞争（与 WM_TRACK_LOADED 处的处理一致）。 */
+    /* cur_index 由 UI（player_open）和解码线程持锁写入，读取同样要持锁。 */
     int cur;
     EnterCriticalSection(&g_player.cs);
     cur = g_player.cur_index;
@@ -1389,23 +1388,52 @@ void ui_refresh_playlist(void)
     ui_select_current(cur);
 }
 
+/* Row that ui_select_current() auto-selected, or -1 if none. Used to let the
+ * selection follow auto-advance / Prev / Next while still leaving a selection
+ * the user made themselves (or a multi-selection) untouched. */
+static int g_auto_selected = -1;
+
 void ui_select_current(int index)
 {
+    /* The playing track's metadata must stay resident while the user scrolls
+     * a long list through the bounded LRU. */
+    playlist_pin_meta(index);
     if (!g_player.hList) return;
-    if (index < 0 || index >= g_playlist.count) return;
+    if (index < 0 || index >= g_playlist.count) {
+        g_auto_selected = -1;
+        return;
+    }
 
     /* "Now playing" is painted from cur_index (the custom-draw accent rail),
-     * not from selection. So auto-advance / refresh must NOT wipe a user's
-     * multi-selection. Only adopt the row as the selection when nothing is
-     * selected (so the list always has a clear focus target); otherwise just
-     * move focus and scroll the playing row into view, leaving selection be. */
-    if (ListView_GetSelectedCount(g_player.hList) == 0) {
+     * not from selection. A selection the user made themselves - or a
+     * multi-selection - must NOT be wiped by auto-advance / refresh. When
+     * nothing is selected we adopt the row as the selection (so the list
+     * always has a clear focus target and Play-after-Stop resumes the track
+     * that was stopped); when the single selection is only the row we
+     * auto-selected for the previous track, it moves along with it. */
+    int sel_count = ListView_GetSelectedCount(g_player.hList);
+    int sel = (sel_count == 1)
+              ? ListView_GetNextItem(g_player.hList, -1, LVNI_SELECTED) : -1;
+
+    if (sel_count == 0) {
         ListView_SetItemState(g_player.hList, index,
                               LVIS_SELECTED | LVIS_FOCUSED,
                               LVIS_SELECTED | LVIS_FOCUSED);
+        g_auto_selected = index;
+    } else if (sel_count == 1 && sel == g_auto_selected && sel != index) {
+        ListView_SetItemState(g_player.hList, sel, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(g_player.hList, index,
+                              LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+        g_auto_selected = index;
     } else {
         ListView_SetItemState(g_player.hList, -1, 0, LVIS_FOCUSED);
         ListView_SetItemState(g_player.hList, index, LVIS_FOCUSED, LVIS_FOCUSED);
+        /* A single selection (e.g. the row just double-clicked to start this
+         * track) becomes the auto-selection again so it follows the next
+         * auto-advance; a multi-selection is left fully alone. */
+        if (sel_count == 1)
+            g_auto_selected = index;
     }
     ListView_EnsureVisible(g_player.hList, index, FALSE);
 }
@@ -1483,11 +1511,12 @@ static const wchar_t *mode_label(int mode)
 
 void ui_update_state_controls(void)
 {
-    int state, mode;
+    int state, mode, cur;
     const LangStrings *L = ui_lang();
     EnterCriticalSection(&g_player.cs);
     state = g_player.state;
     mode  = g_player.play_mode;
+    cur   = g_player.cur_index;
     LeaveCriticalSection(&g_player.cs);
 
     SetWindowTextW(g_player.hBtnPlay,
@@ -1499,7 +1528,18 @@ void ui_update_state_controls(void)
 
     switch (state) {
     case STATE_PLAYING:
-        ui_set_status(L->s_playing);
+        /* Keep the "Playing: <title>" status for every call that refreshes
+         * the state controls (resume, language switch, deleting another
+         * row, ...); it used to fall back to the bare "Playing" label as
+         * soon as anything other than WM_TRACK_LOADED ran. */
+        if (cur >= 0 && cur < g_playlist.count) {
+            PlaylistRowView v;
+            wchar_t nb[256];
+            playlist_row_view(cur, &v, nb, 256);
+            ui_set_status(L->s_playing_title, v.title);
+        } else {
+            ui_set_status(L->s_playing);
+        }
         break;
     case STATE_PAUSED:
         ui_set_status(L->s_paused);
@@ -1542,6 +1582,7 @@ static void add_files_dialog(void)
                              OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
 
     if (!GetOpenFileNameW(&ofn)) return;
+    playlist_import_set_kind(PLAYLIST_IMPORT_ADD);
 
     /* With multiselect, buf = "dir\0file1\0file2\0...\0\0".
      * If there is only one file, buf = "fullpath\0". */
@@ -1580,6 +1621,7 @@ static void add_folder_dialog(void)
     if (SHGetPathFromIDListW(pidl, path)) {
         /* The folder walk runs in bounded slices; the count is reported by the
          * import timer when the session drains. */
+        playlist_import_set_kind(PLAYLIST_IMPORT_ADD);
         playlist_import_path(path);
         ui_run_import();
     }
@@ -1607,6 +1649,7 @@ static void load_m3u_dialog(void)
 
     if (!GetOpenFileNameW(&ofn)) return;
 
+    playlist_import_set_kind(PLAYLIST_IMPORT_M3U);
     if (playlist_import_m3u(buf)) {
         /* The M3U is parsed in bounded slices; the count is reported by the
          * import timer when the session drains. */
@@ -1684,17 +1727,12 @@ static void delete_selected_items(void)
         if (sel[i] == cur) { deleting_current = 1; break; }
 
     if (deleting_current && state != STATE_STOPPED) {
+        /* player_stop() publishes STATE_STOPPED and advances track_gen right
+         * away (under cs), so a WM_TRACK_ENDED from this track that is already
+         * queued in the UI is discarded instead of auto-advancing past the
+         * deleted row. The decoder thread finishes the flush asynchronously. */
         player_stop();
-        /* player_stop 是异步的（只置 CMD_STOP）。此处主动把 state 置为
-         * STOPPED，否则解码线程尚未处理 CMD_STOP 时，队列里可能已有
-         * 本条曲目的 WM_TRACK_ENDED；on_track_ended 会看到 state 仍为
-         * PLAYING 且 cur_index 刚被置 -1，从而 playlist_next_index(-1,…)
-         * 返回 0，导致"删掉正在播放的歌，却自动开始播另一首"。 */
-        EnterCriticalSection(&g_player.cs);
-        g_player.state = STATE_STOPPED;
-        /* 让代数前进：任何已经入队的 WM_TRACK_ENDED 都会被丢弃。 */
-        InterlockedIncrement(&g_player.track_gen);
-        LeaveCriticalSection(&g_player.cs);
+        g_player.seeking = 0;
     }
 
     /* 批量删除：一次压缩完成（sel 已按升序收集）。内部会挂起/恢复 tag 线程
@@ -1718,6 +1756,7 @@ static void delete_selected_items(void)
      * selection as an index set and won't remap after the compaction, so clear
      * it to avoid phantom selection on the rows that shifted up. */
     ListView_SetItemState(g_player.hList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    g_auto_selected = -1;
 
     free(sel);
     ui_refresh_playlist();
@@ -3235,6 +3274,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DROPFILES: {
         HDROP hDrop = (HDROP)wParam;
         UINT n = DragQueryFileW(hDrop, 0xFFFFFFFFU, NULL, 0);
+        playlist_import_set_kind(PLAYLIST_IMPORT_DROP);
         for (UINT i = 0; i < n; i++) {
             UINT len = DragQueryFileW(hDrop, i, NULL, 0);
             wchar_t *path = (wchar_t *)malloc((size_t)(len + 1) * sizeof(wchar_t));
@@ -3265,7 +3305,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 /* Start playing the selected item (or current, or first). */
                 int sel = ListView_GetNextItem(g_player.hList, -1, LVNI_SELECTED);
                 if (sel < 0) sel = cur;
-                if (sel < 0) sel = 0;
+                if (sel < 0 || sel >= g_playlist.count) sel = 0;
                 player_open(sel);
             } else {
                 player_toggle_pause();
@@ -3275,6 +3315,8 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         case IDC_BTN_STOP:
             player_stop();
+            g_player.seeking = 0;   /* cancel any progress-drag preview state */
+            ui_update_state_controls();
             break;
         case IDC_BTN_PREV: {
             int cur, mode;
@@ -3324,6 +3366,11 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
              * UI 线程拷贝的 open_path，同样不触碰 g_playlist。 */
             player_stop();
             playlist_clear();
+            /* Abort() cleared the import session; disarm its timer too, or the
+             * next tick would overwrite "Stopped" with a stale "No audio
+             * files found" message. */
+            KillTimer(hwnd, TIMER_ID_IMPORT);
+            g_player.seeking = 0;
             /* 清空后 cur_index 指向已释放/不存在的条目，必须重置，否则
              * 之后"播放"按钮会拿着悬空索引去选曲。 */
             EnterCriticalSection(&g_player.cs);
@@ -3564,8 +3611,17 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 KillTimer(hwnd, TIMER_ID_IMPORT);
                 const LangStrings *L = ui_lang();
                 int added = playlist_import_added();
-                if (added > 0) ui_set_status(L->s_added_files, added);
-                else           ui_set_status(L->s_no_audio);
+                int kind  = playlist_import_kind();
+                if (kind == PLAYLIST_IMPORT_M3U) {
+                    if (added > 0) ui_set_status(L->s_loaded_m3u, added);
+                    else           ui_set_status(L->s_no_audio_m3u);
+                } else if (added > 0) {
+                    ui_set_status(kind == PLAYLIST_IMPORT_DROP
+                                  ? L->s_dropped_files : L->s_added_files,
+                                  added);
+                } else {
+                    ui_set_status(L->s_no_audio);
+                }
             }
             return 0;
         }
@@ -3575,12 +3631,13 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     /* ---- Worker-thread notifications ---- */
     case WM_TRACK_LOADED: {
-        const LangStrings *L = ui_lang();
-        /* A track's metadata (tags) finished loading in the background.
-         * Do NOT rebuild the list (SetItemCountEx would lose scroll position).
-         * Just refresh selection/focus and update the status text. */
-        /* cur_index 由解码线程（handle_open 持锁）写入，此处持锁读取，
-         * 避免无锁读的数据竞争。 */
+        /* A track finished opening (or stopping): refresh selection/focus,
+         * state controls and the position readout. ui_update_state_controls()
+         * picks the right status for the *current* state, so a stop that
+         * landed while this open was in flight is never overwritten with a
+         * stale "Playing: title". Do NOT rebuild the list (SetItemCountEx
+         * would lose scroll position). */
+        /* cur_index 由 UI（player_open）和解码线程持锁写入，此处持锁读取。 */
         int cur;
         EnterCriticalSection(&g_player.cs);
         cur = g_player.cur_index;
@@ -3589,23 +3646,6 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         ui_select_current(cur);
         ui_update_state_controls();
         ui_update_position();
-
-        /* If the user stopped while this open was in flight, the decoder's
-         * WM_TRACK_LOADED can land after the stop and would otherwise
-         * overwrite the "stopped" status with a stale "playing: title".
-         * Only show the title when the player is actually playing. */
-        int st_now;
-        EnterCriticalSection(&g_player.cs);
-        st_now = g_player.state;
-        LeaveCriticalSection(&g_player.cs);
-        if (st_now != STATE_STOPPED &&
-            cur >= 0 && cur < g_playlist.count) {
-            /* 标题优先于文件名；标签缺失时回退到 name。 */
-            PlaylistRowView v;
-            wchar_t nb[256];
-            playlist_row_view(cur, &v, nb, 256);
-            ui_set_status(L->s_playing_title, v.title);
-        }
         return 0;
     }
 
@@ -3660,6 +3700,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_ID_POSITION);
+        KillTimer(hwnd, TIMER_ID_IMPORT);
         /* Release every GDI object this file owns: the four DPI fonts plus
          * the empty-state icon face, the shape caches, and the row-height
          * image list (the ListView never took ownership of it). The process
@@ -3778,7 +3819,10 @@ void ui_refresh_language(void)
 
     /* Update volume label. */
     {
-        int vol = g_player.volume;
+        int vol;
+        EnterCriticalSection(&g_player.cs);
+        vol = g_player.volume;
+        LeaveCriticalSection(&g_player.cs);
         wchar_t lbl[32];
         _snwprintf(lbl, 32, L->l_volume, vol);
         lbl[31] = 0;

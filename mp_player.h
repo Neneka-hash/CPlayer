@@ -80,11 +80,25 @@ enum PlayMode { MODE_LIST_LOOP = 0, MODE_SINGLE_LOOP, MODE_SHUFFLE };
 enum AudioFormat { FMT_UNKNOWN = 0, FMT_MP3, FMT_FLAC, FMT_WAV, FMT_OGG };
 
 /* Commands posted by the UI thread to the decoder thread. All accesses go
- * through g_player.cs unless noted.
- * CMD_OPEN  - start decoding the track at g_player.open_index
- * CMD_SEEK  - seek to g_player.seek_frame frames
+ * through g_player.cs.
+ * CMD_OPEN  - start decoding the track at `index` (and its private `path` copy)
+ * CMD_SEEK  - seek to `frame` frames
  * CMD_STOP  - stop decoding and flush the output pipeline */
 enum DecoderCmd { CMD_NONE = 0, CMD_OPEN, CMD_SEEK, CMD_STOP };
+
+/* Capacity of the pending-command ring. The enqueue rules coalesce commands
+ * (a new OPEN or STOP supersedes everything pending, only the newest SEEK is
+ * kept), so at most two entries are ever live; 8 leaves ample slack. */
+#define CMD_QUEUE_CAP 8
+
+/* One queued command. `path` is only used by CMD_OPEN: an owned heap copy
+ * of the track path, freed when the entry is consumed or discarded. */
+typedef struct {
+    int      cmd;       /* enum DecoderCmd                                 */
+    int      index;     /* CMD_OPEN: playlist index                        */
+    uint64_t frame;     /* CMD_SEEK: target frame                          */
+    wchar_t *path;      /* CMD_OPEN: owned copy, NULL if index was invalid */
+} DecoderCmdItem;
 
 /* Lifecycle states of a single PCM block in the pool.
  * BS_FREE     - block is available for the decoder to fill
@@ -169,20 +183,20 @@ typedef struct {
 
     /* --- Cross-thread control flags --- */
     volatile LONG quit;            /* set on shutdown                         */
-    volatile LONG cmd;             /* enum DecoderCmd                         */
-    volatile LONG open_index;      /* index for CMD_OPEN                      */
-    volatile LONG64 seek_frame;    /* target frame for CMD_SEEK               */
     volatile LONG flushing;        /* decoder owns; waveOut observes          */
     volatile LONG wo_idle;         /* waveOut owns; decoder observes          */
 
-    /* --- Pending-open path (owned by UI thread, read by decoder thread) ---
-     * Set by player_open() under cs as a private _wcsdup copy of the
-     * playlist entry's path, so the decoder thread (handle_open) never has
-     * to dereference g_playlist.items[] without synchronization. The UI
-     * thread is the only writer of the playlist, and player_open() also runs
-     * on the UI thread, so the copy itself is race-free. The decoder thread
-     * copies it again under cs and uses the local copy outside the lock. */
-    wchar_t        *open_path;    /* NULL when no open is pending            */
+    /* --- Pending decoder commands (FIFO ring, protected by cs) ---
+     * player_open/player_seek/player_stop enqueue here; the decoder thread
+     * pops one command per loop iteration. A queue (instead of a single
+     * slot) keeps a SEEK from overwriting a pending OPEN or STOP when the
+     * user acts faster than the decoder thread consumes the command.
+     * CMD_OPEN carries its own private _wcsdup path copy, so the decoder
+     * thread never touches g_playlist.items[]. */
+    DecoderCmdItem cmd_q[CMD_QUEUE_CAP];
+    int            cmd_head;       /* index of the oldest entry               */
+    int            cmd_tail;       /* index one past the newest entry         */
+    int            cmd_count;      /* number of live entries                  */
 
     /* --- Track generation counter ---
      * Incremented (under cs) every time handle_open installs a new track.

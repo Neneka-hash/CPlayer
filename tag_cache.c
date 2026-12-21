@@ -19,7 +19,11 @@
 #include <io.h>       /* _chsize_s, _fileno */
 
 #define TC_MAGIC   0x43545043u   /* 'CPTC' */
-#define TC_VERSION 1u
+/* Bump whenever tag parsing changes what a record contains: an older cache
+ * file is then discarded on open instead of serving stale results (v1 had
+ * duration 0 for every WAV whose data chunk exceeded the 64 KB header window,
+ * and no strings for FLAC/MP3 files whose cover art hid the text frames). */
+#define TC_VERSION 2u
 #define TC_MAX_STR 4096          /* max wchars per stored string */
 #define TC_MAX_BYTES  (64u * 1024u * 1024u)   /* reset the file above this */
 
@@ -90,8 +94,15 @@ static void tc_index_insert(uint64_t hash, uint64_t offset)
         return;
     int slot = (int)((uint32_t)hash & (uint32_t)tc_mask);
     while (tc_hash[slot] != 0) {
-        if (tc_hash[slot] == hash && tc_off[slot] == offset)
+        if (tc_hash[slot] == hash) {
+            /* One index slot per path hash, pointing at the newest record.
+             * Appending a second slot for the same hash made the older
+             * record shadow the new one forever (a file whose size changed
+             * could never hit the cache again, and one whose content
+             * changed at the same size kept returning the stale tags). */
+            tc_off[slot] = offset;
             return;
+        }
         slot = (slot + 1) & tc_mask;
     }
     tc_hash[slot] = hash;
@@ -191,6 +202,8 @@ void tag_cache_open(void)
     for (;;) {
         long long rec = _ftelli64(tc_fp);
         TCRec r;
+        if (rec < 0 || fsize - rec < (long long)sizeof(r))
+            break;
         if (fread(&r, sizeof(r), 1, tc_fp) != 1)
             break;
         if (r.len_title > TC_MAX_STR || r.len_artist > TC_MAX_STR ||
@@ -198,7 +211,13 @@ void tag_cache_open(void)
             break;
         size_t wchars = (size_t)r.len_title + 1 + r.len_artist + 1 +
                         r.len_album + 1;
-        if (fseek(tc_fp, (long)(wchars * sizeof(wchar_t)), SEEK_CUR) != 0)
+        long long need = (long long)(wchars * sizeof(wchar_t));
+        /* Validate against the real file size BEFORE seeking: seeking past
+         * EOF succeeds on the CRT, which used to index a truncated record and
+         * then extend the file with zero bytes via _chsize_s(good). */
+        if (fsize - _ftelli64(tc_fp) < need)
+            break;
+        if (_fseeki64(tc_fp, need, SEEK_CUR) != 0)
             break;
         tc_index_insert(r.hash, (uint64_t)rec);
         good = _ftelli64(tc_fp);
@@ -269,26 +288,38 @@ int tag_cache_lookup(uint64_t path_hash, uint64_t file_size, TagInfo *out)
             break;
         if (tc_hash[slot] == path_hash) {
             long long save = _ftelli64(tc_fp);
-            if (fseek(tc_fp, (long)tc_off[slot], SEEK_SET) == 0) {
+            if (_fseeki64(tc_fp, (int64_t)tc_off[slot], SEEK_SET) == 0) {
                 TCRec r;
                 if (fread(&r, sizeof(r), 1, tc_fp) == 1 &&
                     r.hash == path_hash && r.file_size == file_size &&
                     r.len_title <= TC_MAX_STR && r.len_artist <= TC_MAX_STR &&
                     r.len_album <= TC_MAX_STR) {
-                    memset(out, 0, sizeof(*out));
-                    out->title  = tc_read_string(tc_fp, r.len_title);
-                    out->artist = tc_read_string(tc_fp, r.len_artist);
-                    out->album  = tc_read_string(tc_fp, r.len_album);
-                    out->duration    = r.duration;
-                    out->bitrate     = r.bitrate;
-                    out->sample_rate = r.sample_rate;
-                    out->channels    = r.channels;
-                    out->file_size   = r.file_size;
-                    hit = 1;
+                    /* Read into a temporary: a truncated/corrupt tail used
+                     * to leave hit = 1 with NULL strings. */
+                    TagInfo tmp;
+                    memset(&tmp, 0, sizeof(tmp));
+                    tmp.title  = tc_read_string(tc_fp, r.len_title);
+                    tmp.artist = tc_read_string(tc_fp, r.len_artist);
+                    tmp.album  = tc_read_string(tc_fp, r.len_album);
+                    if (tmp.title && tmp.artist && tmp.album) {
+                        tmp.duration    = r.duration;
+                        tmp.bitrate     = r.bitrate;
+                        tmp.sample_rate = r.sample_rate;
+                        tmp.channels    = r.channels;
+                        tmp.file_size   = r.file_size;
+                        *out = tmp;
+                        hit = 1;
+                    } else {
+                        free(tmp.title);
+                        free(tmp.artist);
+                        free(tmp.album);
+                    }
                 }
             }
-            fseek(tc_fp, (long)save, SEEK_SET);
-            break;
+            if (save >= 0) _fseeki64(tc_fp, save, SEEK_SET);
+            if (hit) break;
+            /* Older cache files may hold several slots for one hash (before
+             * inserts replaced in place): keep probing on a size mismatch. */
         }
         slot = (slot + 1) & tc_mask;
     }
@@ -319,8 +350,18 @@ void tag_cache_store(uint64_t path_hash, uint64_t file_size, const TagInfo *ti)
     if (lb > TC_MAX_STR) lb = TC_MAX_STR;
 
     EnterCriticalSection(&tc_cs);
-    fseek(tc_fp, 0, SEEK_END);
+    _fseeki64(tc_fp, 0, SEEK_END);
     long long rec = _ftelli64(tc_fp);
+    if (rec >= (long long)TC_MAX_BYTES) {
+        /* File grew past its bound (updated files leave superseded records
+         * behind): start over with a fresh header and an empty index. */
+        tc_index_reset();
+        _chsize_s(_fileno(tc_fp), 0);
+        _fseeki64(tc_fp, 0, SEEK_SET);
+        tc_write_header(tc_fp);
+        fflush(tc_fp);
+        rec = _ftelli64(tc_fp);
+    }
     if (rec >= 0) {
         TCRec r;
         memset(&r, 0, sizeof(r));

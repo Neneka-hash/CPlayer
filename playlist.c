@@ -62,6 +62,7 @@ static EntryMeta   *g_meta_head; /* MRU */
 static EntryMeta   *g_meta_tail; /* LRU */
 static int          g_meta_count;
 static EntryMeta   *g_meta_pin;  /* never evict (currently playing track)  */
+static int          g_meta_pin_index = -1;  /* entry the pin refers to      */
 
 /* ====================================================================== */
 /*  Small helpers                                                          */
@@ -314,8 +315,10 @@ static void meta_release(EntryMeta *m)
             m->owner->meta = NULL;
         unlock();
     }
-    if (m == g_meta_pin)
+    if (m == g_meta_pin) {
         g_meta_pin = NULL;
+        g_meta_pin_index = -1;
+    }
     free(m);
 }
 
@@ -396,6 +399,11 @@ int playlist_install_meta(int index, TagInfo *ti)
     unlock();
 
     meta_push_head(m);
+    /* The pinned entry may have been pinned before its metadata arrived (the
+     * track started playing while its tags were still loading): adopt the
+     * freshly installed block so eviction cannot drop the playing track. */
+    if (index == g_meta_pin_index)
+        g_meta_pin = m;
     meta_evict();
     return 1;
 }
@@ -426,9 +434,11 @@ void playlist_pin_meta(int index)
 {
     if (index < 0 || index >= g_playlist.count) {
         g_meta_pin = NULL;
+        g_meta_pin_index = -1;
         return;
     }
-    g_meta_pin = g_playlist.items[index].meta;
+    g_meta_pin_index = index;
+    g_meta_pin = g_playlist.items[index].meta;   /* may be NULL until loaded */
 }
 
 void playlist_meta_load_sync(int index)
@@ -548,16 +558,22 @@ static int ensure_capacity(void)
     if (g_playlist.count < g_playlist.capacity)
         return 1;
     int newcap = g_playlist.capacity ? g_playlist.capacity * 2 : 256;
+    if (newcap <= g_playlist.capacity)
+        return 0;   /* integer overflow guard */
+    /* The realloc itself must happen under the lock: it may free the old
+     * block immediately, and the metadata worker reads entries[] under this
+     * same lock. Publishing the new base only afterwards would leave a
+     * window where the worker could dereference freed memory. */
+    lock();
     PlaylistEntry *p = (PlaylistEntry *)realloc(
         g_playlist.items, (size_t)newcap * sizeof(PlaylistEntry));
+    if (p) {
+        g_playlist.items    = p;
+        g_playlist.capacity = newcap;
+    }
+    unlock();
     if (!p)
         return 0;
-    /* Publish the new base inside the lock: the metadata worker reads
-     * entries[] under the same lock and must never see a freed base. */
-    lock();
-    g_playlist.items    = p;
-    g_playlist.capacity = newcap;
-    unlock();
     items_moved();
     return 1;
 }
@@ -712,6 +728,20 @@ void playlist_remove_indices(const int *indices, int n)
     }
     memset(&g_playlist.items[w], 0, sizeof(PlaylistEntry) * (size_t)(total - w));
     g_playlist.count = w;
+
+    /* Keep the pinned (playing) entry's index in sync with the compaction. */
+    if (g_meta_pin_index >= 0) {
+        int p = g_meta_pin_index;
+        if (p >= total || kill[p]) {
+            g_meta_pin = NULL;
+            g_meta_pin_index = -1;
+        } else {
+            int above = 0;
+            for (int r = 0; r < p; r++)
+                if (kill[r]) above++;
+            g_meta_pin_index = p - above;
+        }
+    }
     free(kill);
 
     items_moved();
@@ -742,6 +772,7 @@ void playlist_clear(void)
     g_arena_len = 0;
     g_dedup_dirty = 1;
     g_meta_pin = NULL;
+    g_meta_pin_index = -1;
 }
 
 /* ---- Traversal -------------------------------------------------------- */
@@ -762,6 +793,8 @@ int playlist_next_index(int cur, int mode)
         return -1;
     if (n == 1)
         return 0;
+    if (cur < 0 || cur >= n)
+        cur = -1;   /* stale/invalid index behaves like "nothing selected" */
     switch (mode) {
     case MODE_SINGLE_LOOP:
         return cur;
@@ -788,6 +821,8 @@ int playlist_prev_index(int cur, int mode)
         return -1;
     if (n == 1)
         return 0;
+    if (cur < 0 || cur >= n)
+        cur = -1;
     switch (mode) {
     case MODE_SINGLE_LOOP:
         return cur;
@@ -980,10 +1015,32 @@ typedef struct {
     FILE    *m3u;           /* active M3U parse, or NULL */
     int      m3u_cp, m3u_first;
     wchar_t  m3u_dir[PL_PATH_MAX];
-    int      added;
+    int      added;         /* entries added by the current/last session     */
+    int      kind;          /* PLAYLIST_IMPORT_* source of the session       */
 } ImportSession;
 
 static ImportSession g_imp;
+
+/* Start a new session unless one is already running. Each session counts its
+ * own additions from zero, so the completion message never accumulates the
+ * totals of earlier imports. */
+static void imp_begin_session(void)
+{
+    if (!g_imp.active) {
+        g_imp.added  = 0;
+        g_imp.active = 1;
+    }
+}
+
+void playlist_import_set_kind(int kind)
+{
+    g_imp.kind = kind;
+}
+
+int playlist_import_kind(void)
+{
+    return g_imp.kind;
+}
 
 static void imp_push_dir(const wchar_t *path, int depth)
 {
@@ -1022,6 +1079,7 @@ void playlist_import_abort(void)
     g_imp.ndirs = g_imp.dirs_cap = 0;
     g_imp.active = 0;
     g_imp.added = 0;
+    g_imp.kind = PLAYLIST_IMPORT_ADD;
 }
 
 int playlist_import_active(void)
@@ -1041,9 +1099,13 @@ void playlist_import_path(const wchar_t *path)
     DWORD attr = GetFileAttributesW(path);
     if (attr == INVALID_FILE_ATTRIBUTES)
         return;
+    /* Both folders and plain files open/continue a session. Files used to be
+     * added without marking the session active, so dropping files onto the
+     * window produced no timer tick, no completion message, and their count
+     * leaked into the next folder import. */
+    imp_begin_session();
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         imp_push_dir(path, 0);
-        g_imp.active = 1;
     } else {
         if (playlist_add_file_fast(path) >= 0)
             g_imp.added++;
@@ -1072,7 +1134,7 @@ int playlist_import_m3u(const wchar_t *m3u_path)
     g_imp.m3u      = fp;
     g_imp.m3u_cp   = 0;
     g_imp.m3u_first = 1;
-    g_imp.active   = 1;
+    imp_begin_session();
     return 1;
 }
 
@@ -1198,7 +1260,9 @@ int playlist_import_step(int budget_ms)
             }
         } else if (g_imp.m3u) {
             imp_m3u_step();
-            if (feof(g_imp.m3u)) {
+            /* Close on end-of-file OR a read error; otherwise a failed read
+             * would spin in this loop forever (12 ms of every 10 ms tick). */
+            if (feof(g_imp.m3u) || ferror(g_imp.m3u)) {
                 fclose(g_imp.m3u);
                 g_imp.m3u = NULL;
             }

@@ -197,28 +197,93 @@ void waveout_set_volume(int vol)
 /*  播放控制 API（由 UI 线程调用）                                          */
 /* ====================================================================== */
 
+/* ---- Pending-command queue helpers ------------------------------------ *
+ * Every helper below requires g_player.cs to be held. The queue decouples
+ * "user intent" from the decoder thread's pace: a command stays queued until
+ * the decoder actually starts handling it, so a SEEK can no longer overwrite
+ * a pending OPEN or STOP (and vice versa) while the decoder is busy. */
+
+/* Free every queued entry and reset the ring to empty. */
+static void cmdq_clear_locked(void)
+{
+    for (int i = 0; i < g_player.cmd_count; i++) {
+        int idx = (g_player.cmd_head + i) % CMD_QUEUE_CAP;
+        free(g_player.cmd_q[idx].path);
+    }
+    memset(g_player.cmd_q, 0, sizeof(g_player.cmd_q));
+    g_player.cmd_head = g_player.cmd_tail = g_player.cmd_count = 0;
+}
+
+/* Append one command, taking ownership of `path` (may be NULL). */
+static void cmdq_push_locked(int cmd, int index, uint64_t frame, wchar_t *path)
+{
+    if (g_player.cmd_count >= CMD_QUEUE_CAP) {
+        /* Defensive: the coalescing rules keep at most two entries live, but
+         * never leak or write out of bounds if that ever changes. */
+        free(g_player.cmd_q[g_player.cmd_head].path);
+        g_player.cmd_head = (g_player.cmd_head + 1) % CMD_QUEUE_CAP;
+        g_player.cmd_count--;
+    }
+    DecoderCmdItem *it = &g_player.cmd_q[g_player.cmd_tail];
+    it->cmd   = cmd;
+    it->index = index;
+    it->frame = frame;
+    it->path  = path;
+    g_player.cmd_tail = (g_player.cmd_tail + 1) % CMD_QUEUE_CAP;
+    g_player.cmd_count++;
+}
+
+/* Drop every queued entry of one command kind, freeing owned paths, while
+ * keeping the relative order of the remaining entries. */
+static void cmdq_remove_locked(int cmd)
+{
+    int w = 0;
+    for (int k = 0; k < g_player.cmd_count; k++) {
+        int idx = (g_player.cmd_head + k) % CMD_QUEUE_CAP;
+        if (g_player.cmd_q[idx].cmd == cmd) {
+            free(g_player.cmd_q[idx].path);
+            g_player.cmd_q[idx].path = NULL;
+            continue;
+        }
+        if (w != k) {
+            int dst = (g_player.cmd_head + w) % CMD_QUEUE_CAP;
+            g_player.cmd_q[dst] = g_player.cmd_q[idx];
+        }
+        w++;
+    }
+    for (int k = w; k < g_player.cmd_count; k++) {
+        int idx = (g_player.cmd_head + k) % CMD_QUEUE_CAP;
+        memset(&g_player.cmd_q[idx], 0, sizeof(DecoderCmdItem));
+    }
+    g_player.cmd_tail = (g_player.cmd_head + w) % CMD_QUEUE_CAP;
+    g_player.cmd_count = w;
+}
+
 /**
  * player_open - 打开指定索引的曲目并开始播放
  *
  * @index: 播放列表中的曲目索引
  *
- * 在 UI 线程（持 cs）把曲目路径深拷贝到 g_player.open_path，解码线程
- * handle_open 只使用这份私有拷贝，绝不无锁解引用 g_playlist.items[]，
- * 从而消除"UI 清空/删除列表时解码线程读已释放内存"的竞态。播放列表的
- * 所有修改都在 UI 线程完成，而本函数也在 UI 线程运行，故拷贝本身安全。
+ * 先在 UI 线程（播放列表的唯一写者）把曲目路径深拷贝出来，再把它作为
+ * CMD_OPEN 的参数入队；解码线程 handle_open 只使用这份私有拷贝，绝不
+ * 解引用 g_playlist.items[]，从而消除"UI 清空/删除列表时解码线程读已释放
+ * 内存"的竞态。新的 OPEN 会清掉队列里尚未开始的旧命令（新曲目从 0 帧
+ * 开始，旧的 OPEN/SEEK/STOP 都已无意义）；正在执行的命令不受影响。
  */
 void player_open(int index)
 {
+    wchar_t *path = NULL;
+    if (index >= 0 && index < g_playlist.count)
+        path = playlist_dup_path(index);
+
     EnterCriticalSection(&g_player.cs);
-    free(g_player.open_path);
-    g_player.open_path = NULL;
-    if (index >= 0 && index < g_playlist.count) {
-        /* Path text lives in the playlist's packed arena now; take a private
-         * copy while still on the UI thread (the only writer). */
-        g_player.open_path = playlist_dup_path(index);
-    }
-    g_player.open_index = index;
-    InterlockedExchange(&g_player.cmd, CMD_OPEN);
+    cmdq_clear_locked();
+    cmdq_push_locked(CMD_OPEN, index, 0, path);
+    /* Publish the requested index right away: rapid Next/Prev clicks and the
+     * now-playing highlight then advance from the newest request instead of
+     * the decoder's not-yet-updated cur_index (two quick Next clicks used to
+     * compute the same target twice and skip a track). */
+    g_player.cur_index = index;
     LeaveCriticalSection(&g_player.cs);
     SetEvent(g_player.dec_event);
 }
@@ -231,10 +296,20 @@ void player_open(int index)
 void player_seek(uint64_t frame)
 {
     EnterCriticalSection(&g_player.cs);
-    InterlockedExchange64(&g_player.seek_frame, (LONG64)frame);
-    InterlockedExchange(&g_player.cmd, CMD_SEEK);
+    /* 若队列里还有尚未执行的 STOP，说明用户已经按下停止（这次 seek 只是
+     * 钻了 UI 状态尚未刷新的空子）：丢弃这次 seek，让停止保持最终生效。 */
+    int stop_pending = 0;
+    for (int k = 0; k < g_player.cmd_count; k++) {
+        int idx = (g_player.cmd_head + k) % CMD_QUEUE_CAP;
+        if (g_player.cmd_q[idx].cmd == CMD_STOP) { stop_pending = 1; break; }
+    }
+    if (!stop_pending) {
+        cmdq_remove_locked(CMD_SEEK);   /* 多次 seek 只有最新一次有意义 */
+        cmdq_push_locked(CMD_SEEK, 0, frame, NULL);
+    }
     LeaveCriticalSection(&g_player.cs);
-    SetEvent(g_player.dec_event);
+    if (!stop_pending)
+        SetEvent(g_player.dec_event);
 }
 
 /**
@@ -245,7 +320,14 @@ void player_seek(uint64_t frame)
 void player_stop(void)
 {
     EnterCriticalSection(&g_player.cs);
-    InterlockedExchange(&g_player.cmd, CMD_STOP);
+    /* 停止清空所有尚未开始的旧命令，并立即发布 STOPPED 状态（解码线程的
+     * handle_stop 随后完成真正的 flush / 关闭）：这样已经排进 UI 消息队列
+     * 的 WM_TRACK_ENDED 不会看到过期的 STATE_PLAYING 而自动切到下一首，
+     * 进度条也会立刻拒绝过期的点击。 */
+    cmdq_clear_locked();
+    cmdq_push_locked(CMD_STOP, 0, 0, NULL);
+    g_player.state = STATE_STOPPED;
+    InterlockedIncrement(&g_player.track_gen);
     LeaveCriticalSection(&g_player.cs);
     SetEvent(g_player.dec_event);
 }
@@ -331,7 +413,7 @@ int player_start_threads(void)
     }
 
     g_player.quit = 0;
-    g_player.cmd  = CMD_NONE;
+    cmdq_clear_locked();   /* cs is initialised; start with an empty queue */
 
     g_player.dec_thread = CreateThread(NULL, 0, decoder_thread_proc, NULL, 0, NULL);
     g_player.wo_thread  = CreateThread(NULL, 0, waveout_thread_proc,  NULL, 0, NULL);
@@ -380,9 +462,10 @@ void player_shutdown(void)
 
     waveout_close();
 
-    /* 释放未消费的待打开路径拷贝（player_open 分配） */
-    free(g_player.open_path);
-    g_player.open_path = NULL;
+    /* 释放任何未被消费的排队命令（含 player_open 深拷贝的路径） */
+    EnterCriticalSection(&g_player.cs);
+    cmdq_clear_locked();
+    LeaveCriticalSection(&g_player.cs);
 
     if (g_player.wo_event)    { CloseHandle(g_player.wo_event);    g_player.wo_event = NULL; }
     if (g_player.wo_ctrl)     { CloseHandle(g_player.wo_ctrl);     g_player.wo_ctrl = NULL; }

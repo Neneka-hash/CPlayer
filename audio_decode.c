@@ -425,8 +425,10 @@ static void flush_end(void)
 
 /* ---- Command handlers ------------------------------------------------- */
 
-/* Handle CMD_OPEN: flush pipeline, close old decoder, open new file, (re)init waveOut, start playback. */
-static void handle_open(void)
+/* Handle CMD_OPEN: flush pipeline, close old decoder, open new file, (re)init waveOut, start playback.
+ * `open_path` is the private copy queued by player_open() (NULL when the index was invalid);
+ * the caller keeps ownership and frees it after this function returns. */
+static void handle_open(int index, const wchar_t *open_path)
 {
     /* 1. Flush the waveOut pipeline so all blocks return to BS_FREE. */
     EnterCriticalSection(&g_player.cs);
@@ -443,17 +445,12 @@ static void handle_open(void)
     LeaveCriticalSection(&g_player.cs);
     if (old) decoder_close(old);
 
-    /* 3. Take a private copy of the pending-open path under cs, then open
-     * the file outside cs. Never dereference g_playlist.items[] here: the
-     * UI thread may clear/remove entries at any moment. player_open() (UI
-     * thread) already copied the path into g_player.open_path.
-     * index 与 path 在同一个临界区内快照，保证二者来自同一次 player_open
-     * 调用——避免快速连点切歌时"新路径 + 旧索引"的撕裂。 */
-    EnterCriticalSection(&g_player.cs);
-    int index            = g_player.open_index;
-    const wchar_t *src   = g_player.open_path;
-    wchar_t *path        = src ? _wcsdup(src) : NULL;
-    LeaveCriticalSection(&g_player.cs);
+    /* 3. Open the file from the private path copy that was queued together
+     * with this command. Never dereference g_playlist.items[] here: the UI
+     * thread may clear/remove entries at any moment. player_open() (UI
+     * thread) took the copy when it enqueued the command, and the queue
+     * entry keeps the (index, path) pair intact. */
+    const wchar_t *path = open_path;
 
     if (!path) {
         /* Same housekeeping as the open-failure branch below: the previous
@@ -473,7 +470,6 @@ static void handle_open(void)
         return;
     }
     Decoder *d = decoder_open(path);
-    free(path);   /* 局部拷贝用完即释放；open_path 本体由下一次 player_open 或 shutdown 释放 */
     if (!d) {
         /* 打开失败：清理播放状态，避免界面卡在"正在播放"但无音频。 */
         EnterCriticalSection(&g_player.cs);
@@ -492,7 +488,12 @@ static void handle_open(void)
     /* 4. Install the decoder, reset positions, (re)open waveOut if needed. */
     EnterCriticalSection(&g_player.cs);
     g_player.dec          = d;
-    g_player.cur_index    = index;
+    /* player_open() already published cur_index. Only re-assert it when the
+     * queue is empty: if a newer OPEN/STOP is waiting, that command owns the
+     * newest index (or cleared it), and rolling it back here would make the
+     * UI briefly show the superseded track. */
+    if (g_player.cmd_count == 0)
+        g_player.cur_index = index;
     g_player.cur_frame    = 0;
     g_player.eof          = 0;
     g_player.ended_posted = 0;
@@ -554,6 +555,7 @@ static void handle_seek(uint64_t frame)
 {
     EnterCriticalSection(&g_player.cs);
     flush_start();
+    uint64_t total = g_player.total_frames;
     LeaveCriticalSection(&g_player.cs);
 
     flush_wait_idle();
@@ -561,12 +563,16 @@ static void handle_seek(uint64_t frame)
     EnterCriticalSection(&g_player.cs);
     flush_end();
     Decoder *d = g_player.dec;
+    if (frame > total) frame = total;       /* clamp: 100% maps to total_frames */
     LeaveCriticalSection(&g_player.cs);
 
     if (d) {
-        decoder_seek(d, frame);             /* slow, outside cs */
+        int ok = decoder_seek(d, frame);    /* slow, outside cs */
         EnterCriticalSection(&g_player.cs);
-        g_player.cur_frame    = frame;
+        /* Only move the reported position when the decoder really seeked:
+         * a failed seek used to leave the UI at the requested frame while
+         * the decoder kept playing from its old position. */
+        if (ok) g_player.cur_frame = frame;
         g_player.eof          = 0;
         g_player.ended_posted = 0;
         LeaveCriticalSection(&g_player.cs);
@@ -602,6 +608,20 @@ static void handle_stop(void)
 
 /* ---- Thread entry point: streaming decode loop ------------------------ */
 
+/* Pop the oldest queued command into *out (caller holds g_player.cs).
+ * Returns 1 when an entry was dequeued, 0 when the queue is empty. Ownership
+ * of an OPEN entry's path copy moves to the caller. */
+static int cmdq_pop_locked(DecoderCmdItem *out)
+{
+    if (g_player.cmd_count <= 0)
+        return 0;
+    *out = g_player.cmd_q[g_player.cmd_head];
+    memset(&g_player.cmd_q[g_player.cmd_head], 0, sizeof(DecoderCmdItem));
+    g_player.cmd_head = (g_player.cmd_head + 1) % CMD_QUEUE_CAP;
+    g_player.cmd_count--;
+    return 1;
+}
+
 DWORD WINAPI decoder_thread_proc(LPVOID param)
 {
     (void)param;
@@ -609,15 +629,18 @@ DWORD WINAPI decoder_thread_proc(LPVOID param)
     for (;;) {
         if (g_player.quit) break;
 
+        DecoderCmdItem cmd;
+        PcmBlock *blk = NULL;
+        Decoder  *dec = NULL;
+        int have_cmd  = 0;
+
         EnterCriticalSection(&g_player.cs);
 
-        /* Drain any pending command first. */
-        int cmd = (int)InterlockedExchange(&g_player.cmd, CMD_NONE);
-        /* Snapshot the seek target in the same critical section that
-         * consumes the command, so a CMD_SEEK always pairs with the frame
-         * value its sender published (a later seek cannot tear into it). */
-        uint64_t seek_at = (uint64_t)g_player.seek_frame;
-        if (cmd == CMD_NONE) {
+        /* Drain any pending command first. Commands are popped one at a time
+         * in FIFO order; a newer OPEN/SEEK/STOP waits here until the current
+         * one has finished instead of overwriting it. */
+        have_cmd = cmdq_pop_locked(&cmd);
+        if (!have_cmd) {
             /* No command: try to produce one block if we're playing.
              * This is the core streaming decode loop — repeatedly grab a free
              * block, decode PCM into it, push it to the waveOut thread. */
@@ -625,48 +648,49 @@ DWORD WINAPI decoder_thread_proc(LPVOID param)
                               g_player.dec != NULL &&
                               !g_player.eof);
             if (can_decode) {
-                PcmBlock *blk = pool_grab_free();   /* marks BS_DECODING */
-                if (blk) {
-                    Decoder *dec = g_player.dec;
-                    LeaveCriticalSection(&g_player.cs);
-
-                    /* Decode outside the lock (potentially slow). */
-                    int n = decoder_read(dec, blk->data, BUFFER_FRAMES);
-
-                    EnterCriticalSection(&g_player.cs);
-                    int stale = (g_player.cmd != CMD_NONE ||
-                                 g_player.flushing || g_player.quit);
-                    if (stale || n <= 0) {
-                        /* Discard this block: a command intervened, or EOF. */
-                        blk->state = BS_FREE;
-                        if (!stale && n <= 0) {
-                            /* Genuine EOF: let waveOut drain the tail, then
-                             * it posts WM_TRACK_ENDED once buffers empty. */
-                            g_player.eof = 1;
-                        }
-                    } else {
-                        blk->frames = n;
-                        pool_push_filled(blk);      /* marks BS_FILLED, wakes waveOut */
-                        g_player.cur_frame += (uint64_t)n;
-                    }
-                    LeaveCriticalSection(&g_player.cs);
-                    continue;                       /* immediately try next block */
-                }
+                blk = pool_grab_free();             /* marks BS_DECODING */
+                if (blk) dec = g_player.dec;
             }
-            /* Either not playing, or no free block available. */
-            LeaveCriticalSection(&g_player.cs);
-            WaitForSingleObject(g_player.dec_event, INFINITE);
-            continue;
         }
-
         LeaveCriticalSection(&g_player.cs);
 
-        switch (cmd) {
-        case CMD_OPEN: handle_open(); break;
-        case CMD_SEEK: handle_seek(seek_at); break;
-        case CMD_STOP: handle_stop(); break;
-        default: break;
+        if (have_cmd) {
+            switch (cmd.cmd) {
+            case CMD_OPEN: handle_open(cmd.index, cmd.path); break;
+            case CMD_SEEK: handle_seek(cmd.frame); break;
+            case CMD_STOP: handle_stop(); break;
+            default: break;
+            }
+            free(cmd.path);                         /* OPEN's private copy */
+            continue;                               /* check for the next command */
         }
+
+        if (blk) {
+            /* Decode outside the lock (potentially slow). */
+            int n = decoder_read(dec, blk->data, BUFFER_FRAMES);
+
+            EnterCriticalSection(&g_player.cs);
+            int stale = (g_player.cmd_count > 0 ||
+                         g_player.flushing || g_player.quit);
+            if (stale || n <= 0) {
+                /* Discard this block: a command intervened, or EOF. */
+                blk->state = BS_FREE;
+                if (!stale && n <= 0) {
+                    /* Genuine EOF: let waveOut drain the tail, then it posts
+                     * WM_TRACK_ENDED once buffers empty. */
+                    g_player.eof = 1;
+                }
+            } else {
+                blk->frames = n;
+                pool_push_filled(blk);              /* marks BS_FILLED, wakes waveOut */
+                g_player.cur_frame += (uint64_t)n;
+            }
+            LeaveCriticalSection(&g_player.cs);
+            continue;                               /* immediately try next block */
+        }
+
+        /* Either not playing, or no free block available. */
+        WaitForSingleObject(g_player.dec_event, INFINITE);
     }
 
     return 0;

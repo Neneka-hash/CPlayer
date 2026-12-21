@@ -112,8 +112,17 @@ int  playlist_import_step(int budget_ms);
 /* 1 while an import session is still pending. */
 int  playlist_import_active(void);
 
-/* Number of entries added by the current/last session. */
+/* Number of entries added by the current/last session. Reset whenever a
+ * new session starts (or when the session is aborted). */
 int  playlist_import_added(void);
+
+/* What triggered the current/last import session; the UI picks the matching
+ * completion message from it. Call the setter before queueing the work. */
+#define PLAYLIST_IMPORT_ADD   0   /* File > Add files / Add folder             */
+#define PLAYLIST_IMPORT_DROP  1   /* files/folders dropped onto the window     */
+#define PLAYLIST_IMPORT_M3U   2   /* playlist loaded from an .m3u file         */
+void playlist_import_set_kind(int kind);
+int  playlist_import_kind(void);
 
 /* Abandon the pending import work (clear / shutdown). */
 void playlist_import_abort(void);
