@@ -231,6 +231,7 @@ typedef struct {
     int  hover_row;                /* list row under the cursor, -1 if none  */
     int  compact_btn;              /* narrow layout: prev/stop/next icon-only */
     int  compact_mode;             /* narrow layout: mode button short label */
+    int  kbd_nav;                  /* 1 after keyboard nav; buttons show focus */
     int  seeking;                  /* 1 while the user drags the progress bar */
     int  lang;                     /* LANG_ZH / LANG_EN / LANG_ES / LANG_FR / LANG_JA */
 } Player;

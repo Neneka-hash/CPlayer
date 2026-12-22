@@ -3405,8 +3405,10 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SelectObject(dis->hDC, oldF);
         }
 
-        /* Focus ring: 1px accent frame, allocation-free (DC_BRUSH). */
-        if ((dis->itemState & ODS_FOCUS) && !is_press) {
+        /* Focus frame: only after keyboard navigation. A mouse click keeps
+         * ODS_FOCUS on the button, but the inset square is pure noise next
+         * to the hover/press fill, so it is suppressed there. */
+        if (g_player.kbd_nav && (dis->itemState & ODS_FOCUS) && !is_press) {
             RECT fr = rc;
             InflateRect(&fr, -DPIX(3), -DPIX(3));
             SetDCBrushColor(dis->hDC, edge);

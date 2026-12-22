@@ -145,6 +145,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR lpCmd, int nSho
      * stays responsive to UI input. */
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        /* Remember whether the last input came from the keyboard or the
+         * mouse: owner-draw buttons only show their focus frame after
+         * keyboard navigation, so a mouse click leaves no inner square. */
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+            g_player.kbd_nav = 1;
+        else if (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN ||
+                 msg.message == WM_NCLBUTTONDOWN || msg.message == WM_NCRBUTTONDOWN)
+            g_player.kbd_nav = 0;
         /* Route dialog messages so the common dialogs work. */
         if (g_player.hMain && IsDialogMessageW(g_player.hMain, &msg))
             continue;
