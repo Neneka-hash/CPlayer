@@ -86,6 +86,8 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="app.manifest" />
+    <None Include="app.ico" />
+    <None Include="resource.h" />
     <None Include="stb_vorbis.c" />
     <None Include="build_msvc.bat" />
     <None Include="README.md" />

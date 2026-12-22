@@ -59,7 +59,4 @@ int  player_start_threads(void);
 /* 设置退出标志，等待两个线程结束后释放所有音频资源。 */
 void player_shutdown(void);
 
-/* waveOut 工作线程入口。 */
-DWORD WINAPI waveout_thread_proc(LPVOID param);
-
 #endif /* AUDIO_WAVEOUT_H */

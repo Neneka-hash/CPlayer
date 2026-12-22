@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Worker thread entry points (defined at the bottom of this file). */
+static DWORD WINAPI waveout_thread_proc(LPVOID param);
+
 
 /* ====================================================================== */
 /*  缓冲池管理                                                             */
@@ -512,7 +515,7 @@ static int has_pending_audio(void)
  * 持续循环，处理 flush 同步、回收已完成的数据块、提交新数据块和曲目结束检测。
  * 收到 quit 标志时退出。
  */
-DWORD WINAPI waveout_thread_proc(LPVOID param)
+static DWORD WINAPI waveout_thread_proc(LPVOID param)
 {
     (void)param;
 

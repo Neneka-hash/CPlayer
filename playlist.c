@@ -580,13 +580,6 @@ static int ensure_capacity(void)
 
 /* ---- Adding ---------------------------------------------------------- */
 
-int playlist_find(const wchar_t *path)
-{
-    if (!path || !*path)
-        return -1;
-    return dedup_find(path);
-}
-
 int playlist_add_file_fast(const wchar_t *path)
 {
     if (!path || !*path)
@@ -749,13 +742,6 @@ void playlist_remove_indices(const int *indices, int n)
     g_dedup_dirty = 1;
 
     playlist_resume_tag_thread();
-}
-
-void playlist_remove_at(int index)
-{
-    if (index < 0 || index >= g_playlist.count)
-        return;
-    playlist_remove_indices(&index, 1);
 }
 
 void playlist_clear(void)

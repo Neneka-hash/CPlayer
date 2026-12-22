@@ -14,6 +14,7 @@
  */
 #include "mp_player.h"
 #include "win32_ui.h"
+#include "resource.h"
 #include "playlist.h"
 #include "audio_waveout.h"
 #include "audio_decode.h"
@@ -68,14 +69,15 @@
 
 #define CLR_TEXT          RGB( 31,  38,  48)   /* primary text            */
 #define CLR_TEXT_MUTED    RGB(107, 117, 128)   /* secondary text          */
-#define CLR_TEXT_FAINT    RGB(160, 168, 178)   /* placeholders / dashes   */
+#define CLR_TEXT_FAINT    RGB(132, 141, 153)   /* placeholders / dashes   */
 
 #define CLR_OK            RGB( 29, 158, 117)   /* status dot: playing     */
 #define CLR_WARN          RGB(239, 159,  39)   /* status dot: paused      */
 #define CLR_IDLE          RGB(180, 188, 198)   /* status dot: stopped     */
 
-#define CLR_HOVER_BG      RGB(241, 245, 250)   /* row / button hover      */
-#define CLR_SEL_BG        RGB(230, 241, 251)   /* selected / playing row  */
+#define CLR_HOVER_BG      RGB(243, 246, 250)   /* row hover               */
+#define CLR_SELECT_BG     RGB(228, 233, 240)   /* user-selected row       */
+#define CLR_SEL_BG        RGB(230, 241, 251)   /* now-playing row         */
 
 /* Horizontal gutter shared by the list's header labels and its row cells.
  *
@@ -472,6 +474,22 @@ static void hline(HDC dc, int x, int y, int w, COLORREF c)
     fill_rect(dc, x, y, w, 1, c);
 }
 
+/* Stroke a rounded rectangle outline without filling its interior (keyboard
+ * focus ring for the custom-painted sliders). */
+static void outline_round_rect(HDC dc, int x, int y, int w, int h,
+                               int radius, COLORREF color)
+{
+    if (w <= 0 || h <= 0) return;
+    HGDIOBJ opn = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    HGDIOBJ open = SelectObject(dc, pen);
+    int rr = radius * 2;
+    RoundRect(dc, x, y, x + w, y + h, rr, rr);
+    SelectObject(dc, open);
+    SelectObject(dc, opn);
+    DeleteObject(pen);
+}
+
 
 /* ---- Language string table ------------------------------------------- */
 typedef struct {
@@ -483,6 +501,7 @@ typedef struct {
     /* Buttons */
     const wchar_t *b_prev, *b_play, *b_pause, *b_stop, *b_next;
     const wchar_t *mode_ll, *mode_sl, *mode_sh;
+    const wchar_t *mode_ll_s, *mode_sl_s, *mode_sh_s;   /* compact labels */
     /* Status */
     const wchar_t *s_playing, *s_paused, *s_stopped, *s_ready;
     const wchar_t *s_playing_title;     /* L"正在播放: %s" / "Playing: %s" */
@@ -493,21 +512,19 @@ typedef struct {
     const wchar_t *s_no_audio_m3u;      /* L"M3U 中没有可识别的音频文件" */
     const wchar_t *s_saved_m3u;         /* L"已保存 M3U: %s" */
     /* Labels */
-    const wchar_t *l_volume;            /* L"音量: %d%%" */
     const wchar_t *l_empty_hint;        /* playlist empty-state hint */
     /* Dialogs */
     const wchar_t *d_about_title, *d_about_content;
     const wchar_t *d_window_title;
     const wchar_t *d_empty_playlist, *d_save_failed;
     const wchar_t *d_reg_failed, *d_create_failed;
-    const wchar_t *d_alloc_buf, *d_start_thread;
-    const wchar_t *d_err_title, *d_info_title;
+    const wchar_t *d_err_title;
     const wchar_t *d_err_index, *d_err_open, *d_err_device, *d_err_output;
     const wchar_t *d_add_title, *d_folder_title;
     const wchar_t *d_load_m3u_title, *d_save_m3u_title;
     /* File dialog filters */
     const wchar_t *f_audio;
-    const wchar_t *f_m3u_load, *f_m3u_save, *f_m3u_all;
+    const wchar_t *f_m3u_load, *f_m3u_save;
     /* ListView columns */
     const wchar_t *c_title, *c_artist, *c_album, *c_duration;
     const wchar_t *c_bitrate, *c_format, *c_size;
@@ -523,6 +540,7 @@ static const LangStrings LANG_ZH_STRINGS = {
     /* Buttons */
     L"上一首", L"播放", L"暂停", L"停止", L"下一首",
     L"模式: 列表循环", L"模式: 单曲循环", L"模式: 随机播放",
+    L"列表", L"单曲", L"随机",
     /* Status */
     L"正在播放", L"已暂停", L"已停止", L"就绪",
     L"正在播放: %s",
@@ -533,11 +551,10 @@ static const LangStrings LANG_ZH_STRINGS = {
     L"M3U 中没有可识别的音频文件",
     L"已保存 M3U: %s",
     /* Labels */
-    L"音量: %d%%",
     L"播放列表为空 — 将音频文件拖入窗口，或通过「文件」菜单添加",
     /* Dialogs */
     L"关于 CPlayer",
-    L"CPlayer - 极致轻量本地音乐播放器\n"
+    L"极致轻量本地音乐播放器\n"
     L"纯 C99 + Win32 API\n"
     L"MP3 / FLAC / WAV / OGG",
     L"CPlayer - 音乐播放器",
@@ -545,9 +562,7 @@ static const LangStrings LANG_ZH_STRINGS = {
     L"保存 M3U 失败。",
     L"窗口类注册失败",
     L"窗口创建失败",
-    L"无法分配音频缓冲区",
-    L"无法启动音频线程",
-    L"CPlayer", L"CPlayer",
+    L"CPlayer",
     L"无效的曲目索引",
     L"无法打开文件（格式不支持或文件损坏）",
     L"无法打开音频输出设备",
@@ -566,7 +581,6 @@ static const LangStrings LANG_ZH_STRINGS = {
     L"所有文件 (*.*)\0*.*\0\0",
     L"M3U 播放列表 (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0",
     L"M3U 播放列表 (*.m3u)\0*.m3u\0",
-    L"所有文件 (*.*)\0*.*\0\0",
     /* ListView columns */
     L"标题", L"艺术家", L"专辑", L"时长",
     L"比特率", L"格式", L"大小",
@@ -582,6 +596,7 @@ static const LangStrings LANG_EN_STRINGS = {
     /* Buttons */
     L"Previous", L"Play", L"Pause", L"Stop", L"Next",
     L"Mode: List Loop", L"Mode: Single Loop", L"Mode: Shuffle",
+    L"List", L"Single", L"Shuffle",
     /* Status */
     L"Playing", L"Paused", L"Stopped", L"Ready",
     L"Playing: %s",
@@ -592,11 +607,10 @@ static const LangStrings LANG_EN_STRINGS = {
     L"No audio files recognized in M3U",
     L"Saved M3U: %s",
     /* Labels */
-    L"Volume: %d%%",
-    L"Playlist is empty \x2014 drag audio files here, or use the File menu",
+    L"Playlist is empty — drag audio files here, or use the File menu",
     /* Dialogs */
     L"About CPlayer",
-    L"CPlayer - Ultra-lightweight Local Music Player\n"
+    L"Ultra-lightweight Local Music Player\n"
     L"Pure C99 + Win32 API\n"
     L"MP3 / FLAC / WAV / OGG",
     L"CPlayer - Music Player",
@@ -604,9 +618,7 @@ static const LangStrings LANG_EN_STRINGS = {
     L"Failed to save M3U.",
     L"Window class registration failed",
     L"Window creation failed",
-    L"Failed to allocate audio buffer",
-    L"Failed to start audio thread",
-    L"CPlayer", L"CPlayer",
+    L"CPlayer",
     L"Invalid track index",
     L"Cannot open file (unsupported format or corrupt file)",
     L"Cannot open audio output device",
@@ -625,7 +637,6 @@ static const LangStrings LANG_EN_STRINGS = {
     L"All Files (*.*)\0*.*\0\0",
     L"M3U Playlist (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0",
     L"M3U Playlist (*.m3u)\0*.m3u\0",
-    L"All Files (*.*)\0*.*\0\0",
     /* ListView columns */
     L"Title", L"Artist", L"Album", L"Duration",
     L"Bitrate", L"Format", L"Size",
@@ -640,7 +651,8 @@ static const LangStrings LANG_ES_STRINGS = {
     L"Limpiar lista", L"Salir", L"Acerca de...",
     /* Buttons */
     L"Anterior", L"Reproducir", L"Pausa", L"Detener", L"Siguiente",
-    L"Modo: Lista", L"Modo: Una vez", L"Modo: Aleatorio",
+    L"Modo: Lista", L"Modo: Bucle único", L"Modo: Aleatorio",
+    L"Lista", L"Bucle", L"Aleatorio",
     /* Status */
     L"Reproduciendo", L"En pausa", L"Detenido", L"Listo",
     L"Reproduciendo: %s",
@@ -651,29 +663,26 @@ static const LangStrings LANG_ES_STRINGS = {
     L"No se reconocieron archivos de audio en M3U",
     L"Guardado M3U: %s",
     /* Labels */
-    L"Volumen: %d%%",
-    L"Lista vac\x00ed" L"a \x2014 arrastra archivos de audio aqu\x00ed o usa el men\x00fa Archivo",
+    L"Lista vacía — arrastra archivos de audio aquí o usa el menú Archivo",
     /* Dialogs */
     L"Acerca de CPlayer",
-    L"CPlayer - Reproductor de m\x00fasica local ultraligero\n"
+    L"Reproductor de música local ultraligero\n"
     L"C99 puro + Win32 API\n"
     L"MP3 / FLAC / WAV / OGG",
-    L"CPlayer - Reproductor de m\x00fasica",
-    L"La lista de reproducci\x00f3n est\x00e1 vac\x00ed" L"a, no hay nada que guardar.",
+    L"CPlayer - Reproductor de música",
+    L"La lista de reproducción está vacía, no hay nada que guardar.",
     L"Error al guardar M3U.",
     L"Error al registrar la clase de ventana",
     L"Error al crear la ventana",
-    L"Error al asignar el b\x00fa" L"fer de audio",
-    L"Error al iniciar el hilo de audio",
-    L"CPlayer", L"CPlayer",
+    L"CPlayer",
     L"Índice de pista no válido",
     L"No se puede abrir el archivo (formato no compatible o archivo dañado)",
     L"No se puede abrir el dispositivo de salida de audio",
     L"Error de salida de audio (el dispositivo puede estar desconectado)",
     L"Agregar archivos de audio",
     L"Seleccione una carpeta que contenga archivos de audio",
-    L"Cargar lista de reproducci\x00f3n M3U",
-    L"Guardar lista de reproducci\x00f3n M3U",
+    L"Cargar lista de reproducción M3U",
+    L"Guardar lista de reproducción M3U",
     /* File dialog filters */
     L"Archivos de audio (*.mp3;*.flac;*.wav;*.ogg)\0"
     L"*.mp3;*.flac;*.wav;*.ogg\0"
@@ -684,10 +693,9 @@ static const LangStrings LANG_ES_STRINGS = {
     L"Todos los archivos (*.*)\0*.*\0\0",
     L"Lista M3U (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0",
     L"Lista M3U (*.m3u)\0*.m3u\0",
-    L"Todos los archivos (*.*)\0*.*\0\0",
     /* ListView columns */
-    L"T\x00edtulo", L"Artista", L"\x00c1lbum", L"Duraci\x00f3n",
-    L"Tasa de bits", L"Formato", L"Tama\x00f1o",
+    L"Título", L"Artista", L"Álbum", L"Duración",
+    L"Tasa de bits", L"Formato", L"Tamaño",
 };
 
 /* French language pack. */
@@ -696,41 +704,39 @@ static const LangStrings LANG_FR_STRINGS = {
     L"Fichier(&F)", L"Langue(&L)", L"Aide(&H)",
     L"Ajouter des fichiers...", L"Ajouter un dossier...",
     L"Charger une liste...", L"Enregistrer la liste...",
-    L"Vider la liste", L"Quitter", L"\x00c0 propos...",
+    L"Vider la liste", L"Quitter", L"À propos...",
     /* Buttons */
-    L"Pr\x00e9" L"c\x00e9" L"dent", L"Lecture", L"Pause", L"Arr\x00ea" L"ter", L"Suivant",
-    L"Mode: Liste", L"Mode: Piste unique", L"Mode: Al\x00e9" L"atoire",
+    L"Précédent", L"Lecture", L"Pause", L"Arrêter", L"Suivant",
+    L"Mode: Liste", L"Mode: Piste unique", L"Mode: Aléatoire",
+    L"Liste", L"Unique", L"Aléatoire",
     /* Status */
-    L"En cours de lecture", L"En pause", L"Arr\x00ea" L"t\x00e9", L"Pr\x00ea" L"t",
+    L"En cours de lecture", L"En pause", L"Arrêté", L"Prêt",
     L"Lecture en cours: %s",
-    L"Ajout\x00e9 %d fichier(s)",
-    L"D\x00e9pos\x00e9 %d fichier(s)",
-    L"Aucun fichier audio trouv\x00e9",
-    L"Charg\x00e9 %d fichier(s) depuis M3U",
+    L"Ajouté %d fichier(s)",
+    L"Déposé %d fichier(s)",
+    L"Aucun fichier audio trouvé",
+    L"Chargé %d fichier(s) depuis M3U",
     L"Aucun fichier audio reconnu dans M3U",
-    L"M3U enregistr\x00e9: %s",
+    L"M3U enregistré: %s",
     /* Labels */
-    L"Volume: %d%%",
-    L"Liste vide \x2014 d\x00e9posez des fichiers audio ici ou utilisez le menu Fichier",
+    L"Liste vide — déposez des fichiers audio ici ou utilisez le menu Fichier",
     /* Dialogs */
-    L"\x00c0 propos de CPlayer",
-    L"CPlayer - Lecteur musical local ultra-l\x00e9ger\n"
+    L"À propos de CPlayer",
+    L"Lecteur musical local ultra-léger\n"
     L"C99 pur + Win32 API\n"
     L"MP3 / FLAC / WAV / OGG",
     L"CPlayer - Lecteur de musique",
-    L"La liste de lecture est vide, rien \x00e0 enregistrer.",
-    L"\x00c9" L"chec de l'enregistrement M3U.",
-    L"\x00c9" L"chec de l'enregistrement de la classe de fen\x00ea" L"tre",
-    L"\x00c9" L"chec de la cr\x00e9" L"ation de la fen\x00ea" L"tre",
-    L"\x00c9" L"chec de l'allocation du tampon audio",
-    L"\x00c9" L"chec du d\x00e9marrage du thread audio",
-    L"CPlayer", L"CPlayer",
+    L"La liste de lecture est vide, rien à enregistrer.",
+    L"Échec de l'enregistrement M3U.",
+    L"Échec de l'enregistrement de la classe de fenêtre",
+    L"Échec de la création de la fenêtre",
+    L"CPlayer",
     L"Index de piste invalide",
     L"Impossible d'ouvrir le fichier (format non pris en charge ou fichier corrompu)",
     L"Impossible d'ouvrir le périphérique de sortie audio",
     L"Échec de la sortie audio (le périphérique est peut-être déconnecté)",
     L"Ajouter des fichiers audio",
-    L"S\x00e9lectionnez un dossier contenant des fichiers audio",
+    L"Sélectionnez un dossier contenant des fichiers audio",
     L"Charger une liste de lecture M3U",
     L"Enregistrer la liste de lecture M3U",
     /* File dialog filters */
@@ -743,69 +749,65 @@ static const LangStrings LANG_FR_STRINGS = {
     L"Tous les fichiers (*.*)\0*.*\0\0",
     L"Liste M3U (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0",
     L"Liste M3U (*.m3u)\0*.m3u\0",
-    L"Tous les fichiers (*.*)\0*.*\0\0",
     /* ListView columns */
-    L"Titre", L"Artiste", L"Album", L"Dur\x00e9" L"e",
-    L"D\x00e9" L"bit binaire", L"Format", L"Taille",
+    L"Titre", L"Artiste", L"Album", L"Durée",
+    L"Débit binaire", L"Format", L"Taille",
 };
 
 /* Japanese language pack. */
 static const LangStrings LANG_JA_STRINGS = {
     /* Menu */
-    L"\x30d5\x30a1\x30a4\x30eb(&F)", L"\x8a00\x8a9e(&L)", L"\x30d8\x30eb\x30d7(&H)",
-    L"\x30d5\x30a1\x30a4\x30eb\x3092\x8ffd\x52a0...", L"\x30d5\x30a9\x30eb\x30c0\x3092\x8ffd\x52a0...",
-    L"\x30ea\x30b9\x30c8\x3092\x8aad\x307f\x8fbc\x3080...", L"\x30ea\x30b9\x30c8\x3092\x4fdd\x5b58...",
-    L"\x30ea\x30b9\x30c8\x3092\x30af\x30ea\x30a2", L"\x7d42\x4e86", L"\x30d0\x30fc\x30b8\x30e7\x30f3\x60c5\x5831...",
+    L"ファイル(&F)", L"言語(&L)", L"ヘルプ(&H)",
+    L"ファイルを追加...", L"フォルダを追加...",
+    L"リストを読み込む...", L"リストを保存...",
+    L"リストをクリア", L"終了", L"バージョン情報...",
     /* Buttons */
-    L"\x524d\x3078", L"\x518d\x751f", L"\x4e00\x6642\x505c\x6b62", L"\x505c\x6b62", L"\x6b21\x3078",
-    L"\x30e2\x30fc\x30c9: \x30ea\x30b9\x30c8", L"\x30e2\x30fc\x30c9: \x5358\x66f2", L"\x30e2\x30fc\x30c9: \x30b7\x30e3\x30c3\x30d5\x30eb",
+    L"前へ", L"再生", L"一時停止", L"停止", L"次へ",
+    L"モード: リスト", L"モード: 単曲", L"モード: シャッフル",
+    L"リスト", L"単曲", L"シャッフル",
     /* Status */
-    L"\x518d\x751f\x4e2d", L"\x4e00\x6642\x505c\x6b62\x4e2d", L"\x505c\x6b62\x4e2d", L"\x6e96\x5099\x5b8c\x4e86",
-    L"\x518d\x751f\x4e2d: %s",
-    L"%d \x500b\x306e\x30d5\x30a1\x30a4\x30eb\x3092\x8ffd\x52a0\x3057\x307e\x3057\x305f",
-    L"%d \x500b\x306e\x30d5\x30a1\x30a4\x30eb\x3092\x30c9\x30ed\x30c3\x30d7\x3057\x307e\x3057\x305f",
-    L"\x5bfe\x5fdc\x3059\x308b\x30aa\x30fc\x30c7\x30a3\x30aa\x30d5\x30a1\x30a4\x30eb\x304c\x898b\x3064\x304b\x308a\x307e\x305b\x3093",
-    L"M3U \x304b\x3089 %d \x500b\x306e\x30d5\x30a1\x30a4\x30eb\x3092\x8aad\x307f\x8fbc\x307f\x307e\x3057\x305f",
-    L"M3U \x306b\x8a8d\x8b58\x3067\x304d\x308b\x30aa\x30fc\x30c7\x30a3\x30aa\x30d5\x30a1\x30a4\x30eb\x304c\x3042\x308a\x307e\x305b\x3093",
-    L"M3U \x3092\x4fdd\x5b58\x3057\x307e\x3057\x305f: %s",
+    L"再生中", L"一時停止中", L"停止中", L"準備完了",
+    L"再生中: %s",
+    L"%d 個のファイルを追加しました",
+    L"%d 個のファイルをドロップしました",
+    L"対応するオーディオファイルが見つかりません",
+    L"M3U から %d 個のファイルを読み込みました",
+    L"M3U に認識できるオーディオファイルがありません",
+    L"M3U を保存しました: %s",
     /* Labels */
-    L"\x97f3\x91cf: %d%%",
-    L"\x30d7\x30ec\x30a4\x30ea\x30b9\x30c8\x306f\x7a7a\x3067\x3059 \x2014 \x97f3\x58f0\x30d5\x30a1\x30a4\x30eb\x3092\x3053\x3053\x306b\x30c9\x30e9\x30c3\x30b0\x3059\x308b\x304b\x3001[\x30d5\x30a1\x30a4\x30eb] \x30e1\x30cb\x30e5\x30fc\x304b\x3089\x8ffd\x52a0\x3057\x3066\x304f\x3060\x3055\x3044",
+    L"プレイリストは空です — 音声ファイルをここにドラッグするか、[ファイル] メニューから追加してください",
     /* Dialogs */
-    L"CPlayer \x306e\x30d0\x30fc\x30b8\x30e7\x30f3\x60c5\x5831",
-    L"CPlayer - \x8d85\x8efd\x91cf\x30ed\x30fc\x30ab\x30eb\x30df\x30e5\x30fc\x30b8\x30c3\x30af\x30d7\x30ec\x30fc\x30e4\x30fc\n"
-    L"\x7d14\x7c97\x306a C99 + Win32 API\n"
+    L"CPlayer のバージョン情報",
+    L"超軽量ローカル音楽プレーヤー\n"
+    L"純粋な C99 + Win32 API\n"
     L"MP3 / FLAC / WAV / OGG",
-    L"CPlayer - \x30df\x30e5\x30fc\x30b8\x30c3\x30af\x30d7\x30ec\x30fc\x30e4\x30fc",
-    L"\x30d7\x30ec\x30a4\x30ea\x30b9\x30c8\x304c\x7a7a\x3067\x3059\x3002\x4fdd\x5b58\x3059\x308b\x3082\x306e\x306f\x3042\x308a\x307e\x305b\x3093\x3002",
-    L"M3U \x306e\x4fdd\x5b58\x306b\x5931\x6557\x3057\x307e\x3057\x305f\x3002",
-    L"\x30a6\x30a3\x30f3\x30c9\x30a6\x30af\x30e9\x30b9\x306e\x767b\x9332\x306b\x5931\x6557\x3057\x307e\x3057\x305f",
-    L"\x30a6\x30a3\x30f3\x30c9\x30a6\x306e\x4f5c\x6210\x306b\x5931\x6557\x3057\x307e\x3057\x305f",
-    L"\x30aa\x30fc\x30c7\x30a3\x30aa\x30d0\x30c3\x30d5\x30a1\x306e\x5272\x308a\x5f53\x3066\x306b\x5931\x6557\x3057\x307e\x3057\x305f",
-    L"\x30aa\x30fc\x30c7\x30a3\x30aa\x30b9\x30ec\x30c3\x30c9\x306e\x8d77\x52d5\x306b\x5931\x6557\x3057\x307e\x3057\x305f",
-    L"CPlayer", L"CPlayer",
+    L"CPlayer - ミュージックプレーヤー",
+    L"プレイリストが空です。保存するものはありません。",
+    L"M3U の保存に失敗しました。",
+    L"ウィンドウクラスの登録に失敗しました",
+    L"ウィンドウの作成に失敗しました",
+    L"CPlayer",
     L"無効なトラックインデックス",
     L"ファイルを開けません（非対応形式またはファイル破損）",
     L"オーディオ出力デバイスを開けません",
     L"オーディオ出力に失敗しました（デバイスが切断された可能性があります）",
-    L"\x30aa\x30fc\x30c7\x30a3\x30aa\x30d5\x30a1\x30a4\x30eb\x3092\x8ffd\x52a0",
-    L"\x30aa\x30fc\x30c7\x30a3\x30aa\x30d5\x30a1\x30a4\x30eb\x3092\x542b\x3080\x30d5\x30a9\x30eb\x30c0\x3092\x9078\x629e",
-    L"M3U \x30d7\x30ec\x30a4\x30ea\x30b9\x30c8\x3092\x8aad\x307f\x8fbc\x3080",
-    L"M3U \x30d7\x30ec\x30a4\x30ea\x30b9\x30c8\x3092\x4fdd\x5b58",
+    L"オーディオファイルを追加",
+    L"オーディオファイルを含むフォルダを選択",
+    L"M3U プレイリストを読み込む",
+    L"M3U プレイリストを保存",
     /* File dialog filters */
-    L"\x30aa\x30fc\x30c7\x30a3\x30aa\x30d5\x30a1\x30a4\x30eb (*.mp3;*.flac;*.wav;*.ogg)\0"
+    L"オーディオファイル (*.mp3;*.flac;*.wav;*.ogg)\0"
     L"*.mp3;*.flac;*.wav;*.ogg\0"
     L"MP3 (*.mp3)\0*.mp3\0"
     L"FLAC (*.flac)\0*.flac\0"
     L"WAV (*.wav;*.wave)\0*.wav;*.wave\0"
     L"OGG (*.ogg;*.oga)\0*.ogg;*.oga\0"
-    L"\x3059\x3079\x3066\x306e\x30d5\x30a1\x30a4\x30eb (*.*)\0*.*\0\0",
-    L"M3U \x30d7\x30ec\x30a4\x30ea\x30b9\x30c8 (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0",
-    L"M3U \x30d7\x30ec\x30a4\x30ea\x30b9\x30c8 (*.m3u)\0*.m3u\0",
-    L"\x3059\x3079\x3066\x306e\x30d5\x30a1\x30a4\x30eb (*.*)\0*.*\0\0",
+    L"すべてのファイル (*.*)\0*.*\0\0",
+    L"M3U プレイリスト (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0",
+    L"M3U プレイリスト (*.m3u)\0*.m3u\0",
     /* ListView columns */
-    L"\x30bf\x30a4\x30c8\x30eb", L"\x30a2\x30fc\x30c6\x30a3\x30b9\x30c8", L"\x30a2\x30eb\x30d0\x30e0", L"\x6642\x9593",
-    L"\x30d3\x30c3\x30c8\x30ec\x30fc\x30c8", L"\x5f62\x5f0f", L"\x30b5\x30a4\x30ba",
+    L"タイトル", L"アーティスト", L"アルバム", L"時間",
+    L"ビットレート", L"形式", L"サイズ",
 };
 
 /* Language descriptor table — add new languages here. */
@@ -819,13 +821,11 @@ typedef struct {
 static const LangEntry LANG_TABLE[] = {
     { LANG_ZH, L"中文",           &LANG_ZH_STRINGS },
     { LANG_EN, L"English",        &LANG_EN_STRINGS },
-    { LANG_ES, L"Espa\x00f1ol",   &LANG_ES_STRINGS },
-    { LANG_FR, L"Fran\x00e7" L"ais",  &LANG_FR_STRINGS },
-    { LANG_JA, L"\x65e5\x672c\x8a9e", &LANG_JA_STRINGS },
+    { LANG_ES, L"Español",   &LANG_ES_STRINGS },
+    { LANG_FR, L"Français",  &LANG_FR_STRINGS },
+    { LANG_JA, L"日本語", &LANG_JA_STRINGS },
 };
 #define LANG_COUNT ((int)(sizeof(LANG_TABLE) / sizeof(LANG_TABLE[0])))
-/* First entry is the default language. */
-#define LANG_DEFAULT LANG_TABLE[0].id
 
 static const LangStrings *ui_lang(void)
 {
@@ -1034,6 +1034,117 @@ static void ui_apply_list_metrics(void)
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+/* ---- Text metrics -----------------------------------------------------
+ * Button widths and per-column minimum widths are measured from the real
+ * font + current language so every localized label (and icon) fits without
+ * dropping the icon, and the table only hides columns when even the minimum
+ * readable widths would not fit. Layout runs on every resize drag, so the
+ * measured values are cached per (language, DPI). */
+typedef struct {
+    int btn_w;          /* common width for prev/stop/next (icon + label)  */
+    int play_w;         /* primary button width (icon + play/pause label)  */
+    int mode_w;         /* mode pill width (icon + full label)             */
+    int mode_short_w;   /* mode pill width (icon + compact label)          */
+    int col_min[7];     /* minimum readable width of each column           */
+} UiMetrics;
+
+static UiMetrics g_metrics;
+static int g_metrics_lang = -1;
+static int g_metrics_dpi  = -1;
+
+static int ui_text_width_px(const wchar_t *s, HFONT font)
+{
+    if (!s || !*s) return 0;
+    HDC dc = GetDC(NULL);
+    if (!dc) return 0;
+    HFONT old = (HFONT)SelectObject(dc, font ? font : g_player.hFont);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(NULL, dc);
+    return sz.cx;
+}
+
+static int ui_max3(int a, int b, int c)
+{
+    int m = a > b ? a : b;
+    return c > m ? c : m;
+}
+
+static void ui_update_metrics(void)
+{
+    if (g_metrics_lang == g_player.lang && g_metrics_dpi == g_player.dpi &&
+        g_metrics.col_min[0] > 0)
+        return;
+
+    const LangStrings *L = ui_lang();
+    HFONT reg  = g_player.hFont;
+    HFONT bold = g_player.hFontBold ? g_player.hFontBold : reg;
+
+    int secMax = ui_max3(ui_text_width_px(L->b_prev, reg),
+                         ui_text_width_px(L->b_stop, reg),
+                         ui_text_width_px(L->b_next, reg));
+    int playMax = ui_max3(ui_text_width_px(L->b_play, bold),
+                          ui_text_width_px(L->b_pause, bold), 0);
+    int modeFull = ui_max3(ui_text_width_px(L->mode_ll, reg),
+                           ui_text_width_px(L->mode_sl, reg),
+                           ui_text_width_px(L->mode_sh, reg));
+    int modeShort = ui_max3(ui_text_width_px(L->mode_ll_s, reg),
+                            ui_text_width_px(L->mode_sl_s, reg),
+                            ui_text_width_px(L->mode_sh_s, reg));
+
+    const int iconBox = DPIX(14);    /* reserved space for the MDL2 glyph */
+    const int iconGap = DPIX(6);
+    int bw = secMax + iconBox + iconGap + DPIX(12);
+    if (bw < DPIX(58)) bw = DPIX(58);
+    int pw = playMax + iconBox + iconGap + DPIX(16);
+    if (pw < DPIX(76)) pw = DPIX(76);
+    int mw = modeFull + iconBox + iconGap + DPIX(12);
+    if (mw < DPIX(96)) mw = DPIX(96);
+    int msw = modeShort + iconBox + iconGap + DPIX(12);
+    if (msw < DPIX(64)) msw = DPIX(64);
+    g_metrics.btn_w        = bw;
+    g_metrics.play_w       = pw;
+    g_metrics.mode_w       = mw;
+    g_metrics.mode_short_w = msw;
+
+    /* Column floors cover the header label and a representative worst-case
+     * value plus the same inset the header/cells apply on both sides. */
+    int inset = 2 * DPIX(COL_CELL_INSET) + DPIX(2);
+    int durW = ui_text_width_px(L"0:00", reg);
+    int brW  = ui_text_width_px(L"1411 kbps", reg);
+    int fmtW = ui_text_width_px(L"FLAC", reg);
+    int szW  = ui_text_width_px(L"2048.0 MB", reg);
+
+    int c0 = DPIX(96);
+    int c1 = ui_text_width_px(L->c_artist, reg) + inset;
+    int c2 = ui_text_width_px(L->c_album, reg) + inset;
+    int c3 = (ui_text_width_px(L->c_duration, reg) > durW
+              ? ui_text_width_px(L->c_duration, reg) : durW) + inset;
+    int hb = ui_text_width_px(L->c_bitrate, reg);
+    int c4 = (hb > brW ? hb : brW) + inset;
+    int hf = ui_text_width_px(L->c_format, reg);
+    int c5 = (hf > fmtW ? hf : fmtW) + inset;
+    int hs = ui_text_width_px(L->c_size, reg);
+    int c6 = (hs > szW ? hs : szW) + inset;
+    if (c1 < DPIX(56)) c1 = DPIX(56);
+    if (c2 < DPIX(56)) c2 = DPIX(56);
+    if (c3 < DPIX(48)) c3 = DPIX(48);
+    if (c4 < DPIX(64)) c4 = DPIX(64);
+    if (c5 < DPIX(48)) c5 = DPIX(48);
+    if (c6 < DPIX(56)) c6 = DPIX(56);
+
+    g_metrics.col_min[0] = c0;
+    g_metrics.col_min[1] = c1;
+    g_metrics.col_min[2] = c2;
+    g_metrics.col_min[3] = c3;
+    g_metrics.col_min[4] = c4;
+    g_metrics.col_min[5] = c5;
+    g_metrics.col_min[6] = c6;
+    g_metrics_lang = g_player.lang;
+    g_metrics_dpi  = g_player.dpi;
+}
+
 /* ---- Layout -----------------------------------------------------------
  * The window is composed as a vertical stack of three zones:
  *
@@ -1059,12 +1170,11 @@ void ui_layout(void)
     int pad  = DPIX(14);        /* outer margin around the card           */
     int gap  = DPIX(10);        /* vertical gap between zones             */
     int btnH = DPIX(34);        /* transport button height                */
-    int btnW = DPIX(58);        /* secondary transport button width        */
-    int playW = DPIX(76);       /* primary (play/pause) button width      */
-    int modeW = DPIX(112);      /* mode pill width                        */
     int sldH = DPIX(22);        /* slider hit area                        */
     int chipH = DPIX(26);       /* status chip height                     */
     int timeW = DPIX(96);       /* "m:ss / m:ss" readout width            */
+
+    ui_update_metrics();        /* measured button / column widths        */
 
     /* Bottom-up: reserve the transport row, then the seek row, and give
      * whatever remains to the playlist card. */
@@ -1129,6 +1239,7 @@ void ui_layout(void)
         {
             static int last_avail = -1;
             static int last_dpi   = -1;
+            static int last_lang  = -1;
             /* Size the columns from the list's client width, not from the
              * rectangle handed to MoveWindow. Once the playlist is long
              * enough to scroll, the report view reports a client area one
@@ -1142,45 +1253,54 @@ void ui_layout(void)
             int avail = lrc.right - DPIX(2);   /* hairline for the border */
             if (avail < DPIX(200)) avail = DPIX(200);
 
-            if (avail != last_avail || g_player.dpi != last_dpi) {
+            if (avail != last_avail || g_player.dpi != last_dpi ||
+                g_player.lang != last_lang) {
                 last_avail = avail;
                 last_dpi   = g_player.dpi;
+                last_lang  = g_player.lang;
 
+                /* Start from each column's measured minimum readable width
+                 * (header + representative value). If even those do not fit,
+                 * hide the least important columns one at a time in this
+                 * order: Album, Bitrate, Artist, Format. The remaining columns
+                 * then share the extra width by the usual weights. */
                 static const int weight[7] = { 30, 16, 16, 10, 11, 8, 9 };
-                const int total_w = 100;
+                static const int drop_order[4] = { 2, 4, 1, 5 };
+                int show[7] = { 1, 1, 1, 1, 1, 1, 1 };
+                int total_min = 0;
+                for (int c = 0; c < 7; c++)
+                    total_min += g_metrics.col_min[c];
+                for (int d = 0; d < 4 && total_min > avail; d++) {
+                    int c = drop_order[d];
+                    if (!show[c]) continue;
+                    show[c] = 0;
+                    total_min -= g_metrics.col_min[c];
+                }
+
+                int wsum = 0;
+                for (int c = 0; c < 7; c++)
+                    if (show[c]) wsum += weight[c];
+                int extra = avail - total_min;
+                if (extra < 0) extra = 0;
+                int last_col = -1;
+                for (int c = 0; c < 7; c++)
+                    if (show[c]) last_col = c;
+
                 int cw[7];
                 int used = 0;
-
-                for (int c = 0; c < 6; c++) {
-                    cw[c] = avail * weight[c] / total_w;
-                    if (cw[c] < DPIX(36)) cw[c] = DPIX(36);
-                    used += cw[c];
-                }
-                cw[6] = avail - used;
-                if (cw[6] < DPIX(40)) cw[6] = DPIX(40);
-
-                /* Every column has a floor so its content stays legible, and
-                 * near the minimum window width those floors stop fitting all
-                 * at once: the 8% column is lifted above its weighted share,
-                 * which leaves the remainder column below its own floor, so it
-                 * is lifted too - and the seven widths then add up to more than
-                 * the item area. That clipped the last column and raised a
-                 * horizontal scrollbar beneath the rows.
-                 *
-                 * Reconcile once, after the fact, rather than clamping in
-                 * place: hand the overshoot back to the title column, which
-                 * carries the largest share and therefore the most slack. The
-                 * floors need 6 * 36 + 40 = 256 DIP in total, which is well
-                 * under the item area even at the 480 DIP minimum window, so
-                 * the title column always absorbs it without reaching its own
-                 * floor. */
-                {
-                    int over = cw[0] + cw[1] + cw[2] + cw[3] +
-                               cw[4] + cw[5] + cw[6] - avail;
-                    if (over > 0) {
-                        cw[0] -= over;
-                        if (cw[0] < DPIX(36)) cw[0] = DPIX(36);
+                for (int c = 0; c < 7; c++) {
+                    if (!show[c]) {
+                        cw[c] = 0;   /* zero width hides the column */
+                        continue;
                     }
+                    if (c == last_col) {
+                        cw[c] = avail - used;   /* flush with the card edge */
+                    } else {
+                        cw[c] = g_metrics.col_min[c] +
+                                (wsum > 0 ? extra * weight[c] / wsum : 0);
+                        used += cw[c];
+                    }
+                    if (cw[c] < 0) cw[c] = 0;
                 }
 
                 SendMessageW(g_player.hList, WM_SETREDRAW, FALSE, 0);
@@ -1227,91 +1347,92 @@ void ui_layout(void)
 
     /* --- Transport row ---
      * Left cluster: prev / play / stop / next, then the mode pill.
-     * Right side: the volume slider, its percentage readout, and the status
-     * chip.
+     * Right side: the volume slider, its percentage/glyph readout, and the
+     * status chip.
      *
-     * The row has to survive very narrow windows, so the fixed-width items
-     * degrade in priority order before anything is allowed to overlap:
-     *   1. the mode pill shrinks from its full label to a short form,
-     *   2. the volume percentage readout is dropped,
-     *   3. the status chip is hidden entirely.
-     * Only the five transport controls and the volume slider never give way. */
-    int volPctW = DPIX(96);
-    int volW    = DPIX(78);
-    int volTotal = volW + DPIX(6) + volPctW;
-
-    /* Space the left cluster needs before the right cluster is even placed. */
-    int btnRowW = btnW * 3 + playW + DPIX(6) * 4;
-    int modeW_use = modeW;
-    int showVolPct = 1;
-    int showChip   = 1;
-
-    /* Total width budget: everything on the row plus the gaps between the
-     * three groups. If it does not fit, degrade as described above. */
+     * Widths come from the measured metrics above (so localized labels keep
+     * their icons). When the row does not fit, it degrades in this order:
+     *   1. mode pill -> short labels (still icon + label),
+     *   2. volume readout -> speaker glyph only (icon stays, % drops),
+     *   3. prev/stop/next -> icon-only (all three together) and the volume
+     *      slider gets slightly shorter,
+     *   4. status chip -> dot-only pill,
+     *   5. status chip hidden.
+     * The play/pause primary button always keeps its icon and label. */
+    int volPctW     = DPIX(60);
+    int btnGap      = DPIX(5);
+    int volWFull    = DPIX(78);
+    int volWCompact = DPIX(64);
+    int volIconW    = DPIX(22);
+    int compact_mode = 0, compact_btn = 0, showVolPct = 1;
+    int chip_mode = 2;   /* 2 = full chip, 1 = dot only, 0 = hidden */
+    int btnW, playW, modeW_use, volW, volTotal, gapRow;
+    playW = g_metrics.play_w;
     for (;;) {
-        int need = pad * 2 + btnRowW + DPIX(6) + modeW_use + gap
-                 + volTotal + gap + DPIX(120);   /* 120 = comfortable chip */
+        btnW       = compact_btn ? DPIX(34) : g_metrics.btn_w;
+        modeW_use  = compact_mode ? g_metrics.mode_short_w : g_metrics.mode_w;
+        volW       = compact_btn ? volWCompact : volWFull;
+        volTotal   = volW + DPIX(6) + (showVolPct ? volPctW : volIconW);
+        gapRow     = compact_btn ? DPIX(8) : DPIX(9);
+        int btnRowW = btnW * 3 + playW + btnGap * 4;
+        int chipMin = chip_mode == 2 ? DPIX(140) : chip_mode == 1 ? DPIX(28) : 0;
+        int need = pad * 2 + btnRowW + DPIX(6) + modeW_use + gapRow + volTotal;
+        if (chip_mode > 0) need += gapRow + chipMin;
         if (need <= W) break;
-        if (modeW_use > DPIX(64)) {             /* 1: shrink the mode pill */
-            modeW_use = DPIX(64);
-            continue;
-        }
-        if (showVolPct) {                       /* 2: drop the volume label */
-            showVolPct = 0;
-            volTotal   = volW;
-            continue;
-        }
-        if (showChip) {                         /* 3: hide the status chip */
-            showChip = 0;
-            continue;
-        }
-        break;                                  /* nothing left to give */
+        if (!compact_mode)      { compact_mode = 1; continue; }
+        if (showVolPct)         { showVolPct = 0; continue; }
+        if (!compact_btn)       { compact_btn = 1; continue; }
+        if (chip_mode == 2)     { chip_mode = 1; continue; }
+        if (chip_mode == 1)     { chip_mode = 0; continue; }
+        break;  /* nothing left to give (below the enforced minimum width) */
     }
+    g_player.compact_btn  = compact_btn;
+    g_player.compact_mode = compact_mode;
 
     int x = pad;
     if (g_player.hBtnPrev) {
         MoveWindow(g_player.hBtnPrev, x, bottomRowY, btnW, btnH, FALSE);
-        x += btnW + DPIX(6);
+        x += btnW + btnGap;
     }
     if (g_player.hBtnPlay) {
         MoveWindow(g_player.hBtnPlay, x, bottomRowY, playW, btnH, FALSE);
-        x += playW + DPIX(6);
+        x += playW + btnGap;
     }
     if (g_player.hBtnStop) {
         MoveWindow(g_player.hBtnStop, x, bottomRowY, btnW, btnH, FALSE);
-        x += btnW + DPIX(6);
+        x += btnW + btnGap;
     }
     if (g_player.hBtnNext) {
         MoveWindow(g_player.hBtnNext, x, bottomRowY, btnW, btnH, FALSE);
-        x += btnW + DPIX(6);
+        x += btnW + btnGap;
     }
     if (g_player.hBtnMode) {
         MoveWindow(g_player.hBtnMode, x, bottomRowY, modeW_use, btnH, FALSE);
-        x += modeW_use + gap;
+        x += modeW_use + gapRow;
     }
 
     /* Volume cluster pinned to the right edge, vertically centred against the
-     * transport buttons so the whole bottom row shares one baseline. */
+     * transport buttons so the whole bottom row shares one baseline. The
+     * speaker glyph stays visible even when only the compact icon width is
+     * available. */
     int volX = W - pad - volTotal;
     if (volX < x) volX = x;                 /* never overlap the mode pill */
     if (g_player.hVolume && g_player.hLblVol) {
         int vy = bottomRowY + (btnH - sldH) / 2;
         MoveWindow(g_player.hVolume, volX, vy, volW, sldH, FALSE);
-        if (showVolPct) {
-            MoveWindow(g_player.hLblVol, volX + volW + DPIX(6),
-                       bottomRowY + (btnH - chipH) / 2, volPctW, chipH, FALSE);
-            ShowWindow(g_player.hLblVol, SW_SHOW);
-        } else {
-            ShowWindow(g_player.hLblVol, SW_HIDE);
-        }
+        MoveWindow(g_player.hLblVol, volX + volW + DPIX(6),
+                   bottomRowY + (btnH - chipH) / 2,
+                   showVolPct ? volPctW : volIconW, chipH, FALSE);
+        ShowWindow(g_player.hLblVol, SW_SHOW);
     }
 
-    /* Status chip fills the gap between the mode pill and the volume cluster;
-     * it is hidden outright once the window is too narrow to hold it. */
+    /* Status chip fills the gap between the mode pill and the volume cluster.
+     * When only the dot-only width is available, paint_status_chip draws the
+     * compact pill; below that it is hidden. */
     if (g_player.hLblStatus) {
         int chipX = x;
-        int chipW = volX - gap - chipX;
-        if (showChip && chipW >= DPIX(70)) {
+        int chipW = volX - gapRow - chipX;
+        if (chip_mode > 0 && chipW >= DPIX(24)) {
             ShowWindow(g_player.hLblStatus, SW_SHOW);
             MoveWindow(g_player.hLblStatus, chipX,
                        bottomRowY + (btnH - chipH) / 2, chipW, chipH, FALSE);
@@ -1509,6 +1630,18 @@ static const wchar_t *mode_label(int mode)
     }
 }
 
+/* Compact mode label used by the narrow-window pill (no "Mode:" prefix). */
+static const wchar_t *mode_label_short(int mode)
+{
+    const LangStrings *L = ui_lang();
+    switch (mode) {
+    case MODE_SINGLE_LOOP: return L->mode_sl_s;
+    case MODE_SHUFFLE:     return L->mode_sh_s;
+    case MODE_LIST_LOOP:
+    default:               return L->mode_ll_s;
+    }
+}
+
 void ui_update_state_controls(void)
 {
     int state, mode, cur;
@@ -1665,7 +1798,7 @@ static void save_m3u_dialog(void)
     const LangStrings *L = ui_lang();
     if (g_playlist.count == 0) {
         MessageBoxW(g_player.hMain, L->d_empty_playlist,
-                    L->d_info_title, MB_OK | MB_ICONINFORMATION);
+                    L->d_err_title, MB_OK | MB_ICONINFORMATION);
         return;
     }
 
@@ -1735,8 +1868,8 @@ static void delete_selected_items(void)
         g_player.seeking = 0;
     }
 
-    /* 批量删除：一次压缩完成（sel 已按升序收集）。内部会挂起/恢复 tag 线程
-     * 并推进 epoch，远比逐条 playlist_remove_at 划算。 */
+    /* 批量删除：一次压缩完成（sel 已按升序收集），tag 线程只挂起/恢复一次，
+     * epoch 也只推进一次。 */
     playlist_remove_indices(sel, nsel);
 
     /* Recompute cur_index: shift down by the number of removed rows that sat
@@ -1763,92 +1896,149 @@ static void delete_selected_items(void)
     ui_update_state_controls();
 }
 
-/* ---- Header hover / press tracking ------------------------------------
- * The header is custom-drawn (see the WM_NOTIFY branch in the list
- * subclass), but its own mouse messages never pass through that branch,
- * so the hovered / pressed column is tracked here in a dedicated subclass.
- * Both indices are UI-thread-only state, like hover_row; -1 means none.
- * Only the affected item rect is invalidated, so a sweep across the header
- * costs one small repaint per crossing instead of a full header pass. */
-static WNDPROC g_hdr_orig_proc = NULL;
-static int     g_hdr_hover     = -1;
-static int     g_hdr_press     = -1;
+/* The header is custom-drawn in the list subclass's NM_CUSTOMDRAW branch
+ * (passed on by the main window). It has no hover/press styling: the columns
+ * are not sortable, so the header stays a calm, static tinted strip. */
 
-static void hdr_invalidate_item(HWND hh, int col)
+/* Format the display text of one playlist column. Numeric columns are
+ * written into `buf`; text columns return strings owned by the row view or
+ * static literals. Both the custom-draw row painter and LVN_GETDISPINFO go
+ * through this one formatter so the two paths never drift apart. */
+static const wchar_t *ui_row_cell_text(const PlaylistRowView *v, int col,
+                                       wchar_t *buf, int cap)
 {
-    if (col < 0 || !hh) return;
-    RECT rc;
-    if (Header_GetItemRect(hh, col, &rc))
-        InvalidateRect(hh, &rc, FALSE);
-}
-
-/* Hit-test the header, ignoring the resize dividers (a divider drag must
- * not light up the column beside it as if it were clickable).
- *
- * The divider test is done against the item rectangle rather than through
- * HDM_HITTEST's flags: the flag values the common control actually returns
- * do not match the documented HDHT_* constants on every OS build (measured:
- * on-item arrives as 0x0002, divider as 0x0004), so trusting them made every
- * plain hover look like a divider grab. The right edge of the item rect is
- * where the divider lives on all of them. */
-static int hdr_hit_column(HWND hh, LPARAM lParam)
-{
-    HDHITTESTINFO hti;
-    memset(&hti, 0, sizeof(hti));
-    hti.pt.x = (int)(short)LOWORD(lParam);
-    hti.pt.y = (int)(short)HIWORD(lParam);
-    SendMessageW(hh, HDM_HITTEST, 0, (LPARAM)&hti);
-    if (hti.iItem < 0) return -1;
-    RECT ir;
-    if (Header_GetItemRect(hh, hti.iItem, &ir) &&
-        hti.pt.x >= ir.right - DPIX(4))
-        return -1;
-    return hti.iItem;
-}
-
-static LRESULT CALLBACK header_subclass_proc(HWND hwnd, UINT msg,
-                                             WPARAM wParam, LPARAM lParam)
-{
-    if (msg == WM_MOUSEMOVE) {
-        int col = hdr_hit_column(hwnd, lParam);
-        if (col != g_hdr_hover) {
-            int old = g_hdr_hover;
-            g_hdr_hover = col;
-            hdr_invalidate_item(hwnd, old);
-            hdr_invalidate_item(hwnd, col);
+    switch (col) {
+    case 0: return v->title;
+    case 1: return v->artist;
+    case 2: return v->album;
+    case 3:
+        if (v->duration > 0) {
+            ui_format_time(v->duration, buf, cap);
+            return buf;
         }
-        TRACKMOUSEEVENT tme;
-        tme.cbSize    = sizeof(tme);
-        tme.dwFlags   = TME_LEAVE;
-        tme.hwndTrack = hwnd;
-        TrackMouseEvent(&tme);
-    } else if (msg == WM_MOUSELEAVE) {
-        if (g_hdr_hover >= 0) {
-            int old = g_hdr_hover;
-            g_hdr_hover = -1;
-            hdr_invalidate_item(hwnd, old);
+        return L"--:--";
+    case 4:
+        if (v->bitrate > 0) {
+            _snwprintf(buf, (size_t)cap, L"%d kbps", v->bitrate);
+            buf[cap - 1] = 0;
+            return buf;
         }
-        if (g_hdr_press >= 0) {
-            int old = g_hdr_press;
-            g_hdr_press = -1;
-            hdr_invalidate_item(hwnd, old);
+        return L"-";
+    case 5:
+        switch (v->format) {
+        case FMT_MP3:  return L"MP3";
+        case FMT_FLAC: return L"FLAC";
+        case FMT_WAV:  return L"WAV";
+        case FMT_OGG:  return L"OGG";
+        default:       return L"?";
         }
-    } else if (msg == WM_LBUTTONDOWN) {
-        int col = hdr_hit_column(hwnd, lParam);
-        if (col >= 0 && col != g_hdr_press) {
-            int old = g_hdr_press;
-            g_hdr_press = col;
-            hdr_invalidate_item(hwnd, old);
-            hdr_invalidate_item(hwnd, col);
+    case 6:
+        if (v->file_size > 0) {
+            if (v->file_size < (uint64_t)1024 * 1024)
+                _snwprintf(buf, (size_t)cap, L"%.1f KB",
+                           (double)v->file_size / 1024.0);
+            else
+                _snwprintf(buf, (size_t)cap, L"%.1f MB",
+                           (double)v->file_size / 1048576.0);
+            buf[cap - 1] = 0;
+            return buf;
         }
-    } else if (msg == WM_LBUTTONUP) {
-        if (g_hdr_press >= 0) {
-            int old = g_hdr_press;
-            g_hdr_press = -1;
-            hdr_invalidate_item(hwnd, old);
-        }
+        return L"-";
+    default:
+        return L"";
     }
-    return CallWindowProcW(g_hdr_orig_proc, hwnd, msg, wParam, lParam);
+}
+
+/* ---- Row tooltip --------------------------------------------------------
+ * Rows are fully custom-drawn, so the standard ListView infotip never fired
+ * for them. A manually tracked tooltip shows the full title / artist / album
+ * once the pointer rests on a row (see TIMER_ID_TOOLTIP in the main loop). */
+static HWND g_hTooltip = NULL;
+static int  g_tooltip_shown = 0;
+
+static void ui_tooltip_hide(void)
+{
+    g_tooltip_shown = 0;
+    if (g_player.hMain)
+        KillTimer(g_player.hMain, TIMER_ID_TOOLTIP);
+    if (g_hTooltip) {
+        TOOLINFOW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+        ti.hwnd = g_player.hMain;
+        ti.uId = 1;
+        SendMessageW(g_hTooltip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
+        ShowWindow(g_hTooltip, SW_HIDE);
+    }
+}
+
+static void ui_tooltip_show_row(int row)
+{
+    if (!g_hTooltip || row < 0 || row >= g_playlist.count || !g_player.hList)
+        return;
+    PlaylistRowView v;
+    wchar_t nb[256];
+    wchar_t text[640];
+    playlist_row_view(row, &v, nb, 256);
+    _snwprintf(text, 640, L"%s\n%s — %s", v.title, v.artist, v.album);
+    text[639] = 0;
+
+    POINT pt;
+    GetCursorPos(&pt);
+    pt.x += DPIX(16);
+    pt.y += DPIX(22);
+
+    TOOLINFOW ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+    ti.hwnd = g_player.hMain;
+    ti.uId = 1;
+    ti.lpszText = text;
+    SendMessageW(g_hTooltip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+    SendMessageW(g_hTooltip, TTM_TRACKPOSITION, 0, MAKELPARAM(pt.x, pt.y));
+    SendMessageW(g_hTooltip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&ti);
+    g_tooltip_shown = 1;
+}
+
+/* Safety net for the track-style tooltip: if the pointer slipped out of the
+ * list (or onto another row) without a mouse-leave message reaching us, hide
+ * it on the next position tick. */
+static void ui_tooltip_validate(void)
+{
+    if (!g_tooltip_shown || !g_hTooltip || !g_player.hList)
+        return;
+    POINT pt;
+    GetCursorPos(&pt);
+    HWND under = WindowFromPoint(pt);
+    POINT c = pt;
+    ScreenToClient(g_player.hList, &c);
+    LVHITTESTINFO hti;
+    memset(&hti, 0, sizeof(hti));
+    hti.pt = c;
+    int row = ListView_HitTest(g_player.hList, &hti) ? hti.iItem : -1;
+    if (under != g_player.hList || row < 0 || row != g_player.hover_row)
+        ui_tooltip_hide();
+}
+
+static void ui_tooltip_create(void)
+{
+    g_hTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0, 0, 0, 0, g_player.hMain, NULL,
+        (HINSTANCE)GetWindowLongPtrW(g_player.hMain, GWLP_HINSTANCE), NULL);
+    if (!g_hTooltip)
+        return;
+    TOOLINFOW ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+    ti.hwnd = g_player.hMain;
+    ti.uId = 1;
+    ti.lpszText = L"";
+    SendMessageW(g_hTooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    SendMessageW(g_hTooltip, TTM_SETMAXTIPWIDTH, 0, DPIX(560));
 }
 
 /* Subclass procedure for the playlist ListView.
@@ -1864,6 +2054,11 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
         return SendMessageW(GetParent(hwnd), WM_DROPFILES, wParam, lParam);
     }
 
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_KEYDOWN ||
+        msg == WM_MOUSEWHEEL || msg == WM_VSCROLL || msg == WM_HSCROLL) {
+        ui_tooltip_hide();
+    }
+
     if (msg == WM_MOUSEMOVE) {
         /* Track which row the cursor is over so the custom draw can tint it. */
         LVHITTESTINFO hti;
@@ -1876,6 +2071,9 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
             g_player.hover_row = row;
             if (old >= 0) ListView_Update(hwnd, old);
             if (row >= 0) ListView_Update(hwnd, row);
+            ui_tooltip_hide();
+            if (row >= 0 && g_player.hMain)
+                SetTimer(g_player.hMain, TIMER_ID_TOOLTIP, TOOLTIP_DELAY_MS, NULL);
         }
         /* Ask for a WM_MOUSELEAVE so the hover tint clears when the cursor
          * leaves the control entirely. */
@@ -1885,6 +2083,7 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
         tme.hwndTrack = hwnd;
         TrackMouseEvent(&tme);
     } else if (msg == WM_MOUSELEAVE) {
+        ui_tooltip_hide();
         if (g_player.hover_row >= 0) {
             ListView_Update(hwnd, g_player.hover_row);
             g_player.hover_row = -1;
@@ -1917,27 +2116,16 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                 return CDRF_NOTIFYITEMDRAW;
             }
             if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
-                /* Hover / press follow the same accent ramp as the buttons:
-                 * resting tinted -> hover one step deeper -> press deepest,
-                 * with the underline and the label ink darkening along. */
-                int hcol = (int)cd->dwItemSpec;
-                int h_press = (g_hdr_press == hcol);
-                int h_hover = !h_press && (g_hdr_hover == hcol);
-                COLORREF hfill  = h_press ? CLR_ACCENT_SOFT_PRESS
-                                : h_hover ? CLR_ACCENT_SOFT_HOVER
-                                          : CLR_ACCENT_SOFT;
-                COLORREF hline  = h_press ? CLR_ACCENT_DARK
-                                : h_hover ? CLR_ACCENT
-                                          : CLR_ACCENT_EDGE;
-                COLORREF htext  = h_press ? CLR_ACCENT_DARK : CLR_ACCENT_TEXT;
-
+                /* Hidden columns have zero width: nothing to paint. */
+                if (cd->rc.right <= cd->rc.left)
+                    return CDRF_SKIPDEFAULT;
                 fill_rect(cd->hdc, cd->rc.left, cd->rc.top,
                           cd->rc.right - cd->rc.left,
-                          cd->rc.bottom - cd->rc.top, hfill);
+                          cd->rc.bottom - cd->rc.top, CLR_ACCENT_SOFT);
                 /* 2 DIP accent underline for a bit of weight. */
                 fill_rect(cd->hdc, cd->rc.left, cd->rc.bottom - DPIX(2),
                           cd->rc.right - cd->rc.left, DPIX(2),
-                          hline);
+                          CLR_ACCENT_EDGE);
                 HDITEMW hi; wchar_t text[64];
                 memset(&hi, 0, sizeof(hi));
                 hi.mask = HDI_TEXT;
@@ -1945,7 +2133,7 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                 hi.cchTextMax = 64;
                 Header_GetItem(g_hHeader, cd->dwItemSpec, &hi);
                 SetBkMode(cd->hdc, TRANSPARENT);
-                SetTextColor(cd->hdc, htext);
+                SetTextColor(cd->hdc, CLR_ACCENT_TEXT);
                 HFONT oldF = (HFONT)SelectObject(cd->hdc, g_player.hFont);
                 RECT tr = cd->rc;
                 /* Inset both edges by the same cell margin the report view
@@ -1954,14 +2142,15 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                  * and the four numeric ones right-aligned, matching the
                  * LVCFMT_* justification set on the columns themselves - the
                  * header does not inherit it because we paint the label by
-                 * hand. */
+                 * hand. DT_END_ELLIPSIS keeps a tight column from clipping
+                 * the leading letters off a right-aligned label. */
                 int right_aligned = (cd->dwItemSpec == 3 || cd->dwItemSpec == 4 ||
                                      cd->dwItemSpec == 5 || cd->dwItemSpec == 6);
                 tr.left  += DPIX(COL_CELL_INSET);
                 tr.right -= DPIX(COL_CELL_INSET);
                 DrawTextW(cd->hdc, text ? text : L"", -1, &tr,
                           (right_aligned ? DT_RIGHT : DT_LEFT) |
-                          DT_VCENTER | DT_SINGLELINE);
+                          DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 SelectObject(cd->hdc, oldF);
                 return CDRF_SKIPDEFAULT;
             }
@@ -1997,6 +2186,7 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
              * LVN_GETDISPINFO). ~20 rows = ~160 cross-control Sends per
              * paint. Now: one lock per paint, zero Sends per row. */
             static int paint_cur = -1;
+            static int paint_focused = 0;
             static int m_gutter = 0, m_inset = 0, m_railw = 0;
 
             if (rowcd->nmcd.dwDrawStage == CDDS_PREPAINT) {
@@ -2015,9 +2205,10 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                     int cy = crc.bottom / 2;
                     SetBkMode(dc, TRANSPARENT);
 
+                    int has_glyph = (g_hFontEmpty && crc.bottom > DPIX(120));
                     RECT tr;
-                    if (g_hFontEmpty && crc.bottom > DPIX(120)) {
-                        /* Large audio glyph above the hint line. */
+                    if (has_glyph) {
+                        /* Large audio glyph above the hint. */
                         tr.left   = cx - DPIX(60);
                         tr.top    = cy - DPIX(44);
                         tr.right  = cx + DPIX(60);
@@ -2028,22 +2219,32 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                         DrawTextW(dc, &glyph, 1, &tr,
                                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         SelectObject(dc, of);
-                        tr.left   = DPIX(20);
-                        tr.top    = cy + DPIX(4);
-                        tr.right  = crc.right - DPIX(20);
-                        tr.bottom = cy + DPIX(4) + DPIX(24);
-                    } else {
-                        /* Too short for the glyph: text only, still centred. */
-                        tr.left   = DPIX(20);
-                        tr.top    = cy - DPIX(12);
-                        tr.right  = crc.right - DPIX(20);
-                        tr.bottom = cy + DPIX(12);
                     }
-                    SetTextColor(dc, CLR_TEXT_FAINT);
+                    /* Wrap the hint when the window is narrow instead of
+                     * truncating it to an ellipsis; measure the wrapped block
+                     * first so a single line stays nicely centred under the
+                     * glyph. */
                     HFONT of = (HFONT)SelectObject(dc, g_player.hFont);
+                    int hint_l = DPIX(24);
+                    int hint_r = crc.right - DPIX(24);
+                    if (hint_r < hint_l) hint_r = hint_l;
+                    tr.left  = hint_l;
+                    tr.right = hint_r;
+                    tr.top   = 0;
+                    tr.bottom = 0;
                     DrawTextW(dc, Ls->l_empty_hint, -1, &tr,
-                              DT_CENTER | DT_VCENTER | DT_SINGLELINE |
-                              DT_END_ELLIPSIS);
+                              DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+                    int th = tr.bottom - tr.top;
+                    int ty = has_glyph ? (cy + DPIX(4)) : (cy - th / 2);
+                    if (ty + th > crc.bottom - DPIX(6)) ty = crc.bottom - DPIX(6) - th;
+                    if (ty < DPIX(6)) ty = DPIX(6);
+                    tr.left   = hint_l;
+                    tr.right  = hint_r;
+                    tr.top    = ty;
+                    tr.bottom = ty + th;
+                    SetTextColor(dc, CLR_TEXT_FAINT);
+                    DrawTextW(dc, Ls->l_empty_hint, -1, &tr,
+                              DT_CENTER | DT_TOP | DT_WORDBREAK);
                     SelectObject(dc, of);
                     return CDRF_SKIPDEFAULT;
                 }
@@ -2058,6 +2259,7 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                 m_gutter = DPIX(COL_GUTTER);
                 m_inset  = DPIX(COL_CELL_INSET);
                 m_railw  = DPIX(4);
+                paint_focused = (GetFocus() == hwnd);
                 /* Prefetch metadata for the rows about to be painted. Runs once
                  * per paint pass (not per row); the request is idempotent and
                  * keeps the lazy loader warming exactly the visible window.
@@ -2093,15 +2295,20 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                  * every row, painting the whole list tinted). One
                  * LVM_GETITEMSTATE per visible row is cheap; the expensive
                  * part was the 7 text round-trips, which stay eliminated. */
-                int sel = (ListView_GetItemState(hwnd, row, LVIS_SELECTED)
-                           & LVIS_SELECTED) != 0;
-                int now = (row == cur);
+                UINT istate = ListView_GetItemState(hwnd, row,
+                                                    LVIS_SELECTED | LVIS_FOCUSED);
+                int sel     = (istate & LVIS_SELECTED) != 0;
+                int focused = (istate & LVIS_FOCUSED) != 0;
+                int now     = (row == cur);
                 int rowW = rr.right - rr.left;
                 int rowH = rr.bottom - rr.top;
 
+                /* Distinct fills: now-playing keeps the soft accent tint and
+                 * rail; a user selection is a neutral grey-blue so selecting
+                 * another row does not look like a second playing row. */
                 COLORREF bg = CLR_SURFACE;
-                if (sel)                           bg = CLR_SEL_BG;
-                else if (now)                      bg = CLR_SEL_BG;
+                if (now)                            bg = CLR_SEL_BG;
+                else if (sel)                       bg = CLR_SELECT_BG;
                 else if (row == g_player.hover_row) bg = CLR_HOVER_BG;
 
                 fill_rect(dc, rr.left, rr.top, rowW, rowH, bg);
@@ -2128,40 +2335,15 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                 PlaylistRowView v;
                 wchar_t name_b[256];
                 playlist_row_view(row, &v, name_b, 256);
-                wchar_t dur_b[32], br_b[32], sz_b[32];
+                wchar_t cell_buf[7][64];
                 const wchar_t *cell_t[7];
-                cell_t[0] = v.title;
-                cell_t[1] = v.artist;
-                cell_t[2] = v.album;
-                if (v.duration > 0) {
-                    ui_format_time(v.duration, dur_b, 32);
-                    cell_t[3] = dur_b;
-                } else cell_t[3] = L"--:--";
-                if (v.bitrate > 0) {
-                    _snwprintf(br_b, 32, L"%d kbps", v.bitrate);
-                    br_b[31] = 0;
-                    cell_t[4] = br_b;
-                } else cell_t[4] = L"-";
-                switch (v.format) {
-                case 1:  cell_t[5] = L"MP3";  break;
-                case 2:  cell_t[5] = L"FLAC"; break;
-                case 3:  cell_t[5] = L"WAV";  break;
-                case 4:  cell_t[5] = L"OGG";  break;
-                default: cell_t[5] = L"?";    break;
-                }
-                if (v.file_size > 0) {
-                    if (v.file_size < (uint64_t)1024 * 1024)
-                        _snwprintf(sz_b, 32, L"%.1f KB",
-                                   (double)v.file_size / 1024.0);
-                    else
-                        _snwprintf(sz_b, 32, L"%.1f MB",
-                                   (double)v.file_size / 1048576.0);
-                    sz_b[31] = 0;
-                    cell_t[6] = sz_b;
-                } else cell_t[6] = L"-";
+                for (int c = 0; c < 7; c++)
+                    cell_t[c] = ui_row_cell_text(&v, c, cell_buf[c], 64);
 
                 int x = rr.left;
                 for (int c = 0; c < 7 && x < rr.right; c++) {
+                    if (colw[c] <= 0)
+                        continue;           /* hidden responsive column */
                     /* Both edges carry the same margin the header applies to
                      * its label, so a value sits exactly under its heading and
                      * the two never drift apart at any DPI. */
@@ -2194,6 +2376,14 @@ static LRESULT CALLBACK list_subclass_proc(HWND hwnd, UINT msg,
                               (c >= 3 ? DT_RIGHT : DT_LEFT) |
                               DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     x += colw[c];
+                }
+                /* Visible keyboard focus on the focused row (matters when
+                 * moving focus with the keyboard in a multi-selection). */
+                if (paint_focused && focused) {
+                    RECT fr = rr;
+                    InflateRect(&fr, -1, -1);
+                    SetDCBrushColor(dc, CLR_ACCENT);
+                    FrameRect(dc, &fr, (HBRUSH)GetStockObject(DC_BRUSH));
                 }
                 SelectObject(dc, oldF);
                 return CDRF_SKIPDEFAULT;
@@ -2335,11 +2525,20 @@ static LRESULT CALLBACK progress_subclass_proc(HWND hwnd, UINT msg,
         GetClientRect(hwnd, &rc);
         fill_rect(dc, 0, 0, rc.right, rc.bottom, CLR_PAGE);
         paint_slider(hwnd, dc, slider_fill_pct(hwnd));
+        if (GetFocus() == hwnd)
+            outline_round_rect(dc, DPIX(1), DPIX(1),
+                               rc.right - DPIX(2), rc.bottom - DPIX(2),
+                               (rc.bottom - DPIX(2)) / 2, CLR_ACCENT);
         EndPaint(hwnd, &ps);
         return 0;
     }
     if (msg == WM_ERASEBKGND)
         return 1;                       /* background handled in WM_PAINT */
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+        LRESULT r = CallWindowProcW(g_progress_orig_proc, hwnd, msg, wParam, lParam);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return r;
+    }
 
     if (msg == WM_LBUTTONDOWN) {
         /* 停止态下没有可跳转的曲目：不接受点击，否则会把进度条拖到一个
@@ -2374,6 +2573,7 @@ static LRESULT CALLBACK progress_subclass_proc(HWND hwnd, UINT msg,
         int pos = (ch.right > ch.left)
             ? MulDiv(cx - ch.left, hi - lo, ch.right - ch.left) + lo
             : lo;
+        SetFocus(hwnd);
         SendMessageW(hwnd, TBM_SETPOS, TRUE, pos);
         InvalidateRect(hwnd, NULL, FALSE);
         /* 复用父窗口已有的 seek 逻辑（WM_HSCROLL 的 TB_THUMBPOSITION 分支）。 */
@@ -2406,11 +2606,20 @@ static LRESULT CALLBACK volume_subclass_proc(HWND hwnd, UINT msg,
         GetClientRect(hwnd, &rc);
         fill_rect(dc, 0, 0, rc.right, rc.bottom, CLR_PAGE);
         paint_slider(hwnd, dc, slider_fill_pct(hwnd));
+        if (GetFocus() == hwnd)
+            outline_round_rect(dc, DPIX(1), DPIX(1),
+                               rc.right - DPIX(2), rc.bottom - DPIX(2),
+                               (rc.bottom - DPIX(2)) / 2, CLR_ACCENT);
         EndPaint(hwnd, &ps);
         return 0;
     }
     if (msg == WM_ERASEBKGND)
         return 1;
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+        LRESULT r = CallWindowProcW(g_volume_orig_proc, hwnd, msg, wParam, lParam);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return r;
+    }
 
     if (msg == WM_LBUTTONDOWN) {
         int x = (int)(short)LOWORD(lParam);
@@ -2433,6 +2642,7 @@ static LRESULT CALLBACK volume_subclass_proc(HWND hwnd, UINT msg,
         int pos = (ch.right > ch.left)
             ? MulDiv(cx - ch.left, hi - lo, ch.right - ch.left) + lo
             : lo;
+        SetFocus(hwnd);
         SendMessageW(hwnd, TBM_SETPOS, TRUE, pos);
         InvalidateRect(hwnd, NULL, FALSE);
         SendMessageW(GetParent(hwnd), WM_HSCROLL,
@@ -2488,6 +2698,14 @@ static void paint_status_chip(HWND hwnd, HDC dc)
     int d  = DPIX(6);
     int cy = H / 2;
     int dotX = DPIX(12);
+    if (W < DPIX(70)) {
+        /* Narrow layout: dot-only pill keeps the play state visible. */
+        int cx = W / 2;
+        draw_round_rect(dc, cx - DPIX(2), cy - d / 2 - DPIX(2),
+                        d + DPIX(4), d + DPIX(4), (d + DPIX(4)) / 2, halo, halo);
+        draw_round_rect(dc, cx - d / 2, cy - d / 2, d, d, d / 2, dot, dot);
+        return;
+    }
     draw_round_rect(dc, dotX - DPIX(2), cy - d / 2 - DPIX(2),
                     d + DPIX(4), d + DPIX(4), (d + DPIX(4)) / 2, halo, halo);
     draw_round_rect(dc, dotX, cy - d / 2, d, d, d / 2, dot, dot);
@@ -2563,32 +2781,27 @@ static void paint_vol_readout(HWND hwnd, HDC dc)
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, ink);
 
-    /* Glyph on the left, centred vertically against the row. */
+    /* Glyph on the left, centred vertically against the row. In the narrow
+     * layout the label is only the icon width wide: keep the speaker glyph
+     * (centred) so the volume slider never turns into an anonymous bar. */
     int iconW = DPIX(18);
     RECT ir = rc;
-    ir.right = ir.left + iconW;
     HFONT oldF = (HFONT)SelectObject(dc, g_player.hFontIcon);
+    if (rc.right - rc.left < iconW + DPIX(18)) {
+        DrawTextW(dc, &glyph, 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, oldF);
+        return;
+    }
+    ir.right = ir.left + iconW;
     DrawTextW(dc, &glyph, 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, oldF);
 
-    /* Readout: show just the number and the percent sign.  The word
-     * "volume" is redundant next to a speaker glyph, and dropping it keeps
-     * the cluster compact in every language pack (the translated prefix
-     * varies a lot in width: "Volume:" / "Volumen:" / "音量:" ...). */
-    wchar_t raw[64];
-    wcsncpy(raw, g_player.lbl_vol, 63);
-    raw[63] = 0;
-    wchar_t buf[64];
-    int  bi = 0;
-    for (int i = 0; raw[i] && bi < 60; i++) {
-        if ((raw[i] >= L'0' && raw[i] <= L'9') || raw[i] == L'%')
-            buf[bi++] = raw[i];
-    }
-    buf[bi] = 0;
-    if (bi == 0) {                       /* unexpected format: show as-is */
-        wcsncpy(buf, raw, 60);
-        buf[60] = 0;
-    }
+    /* Readout: just the number and the percent sign. The word "volume" is
+     * redundant next to a speaker glyph, so the label is language-neutral
+     * and built straight from g_player.volume (no localized prefix). */
+    wchar_t buf[16];
+    _snwprintf(buf, 16, L"%d%%", vol);
+    buf[15] = 0;
 
     SetTextColor(dc, CLR_TEXT_MUTED);
     oldF = (HFONT)SelectObject(dc, g_player.hFontSm);
@@ -2852,8 +3065,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_list_orig_proc = (WNDPROC)SetWindowLongPtrW(g_player.hList,
                                 GWLP_WNDPROC, (LONG_PTR)list_subclass_proc);
 
-        /* ListView header: grab HWND for custom draw, subclass it so the
-         * hovered / pressed column can be tracked, then apply the per-DPI
+        /* ListView header: grab HWND for custom draw, then apply the per-DPI
          * metrics: a 1px spacer image list buys generous 30 DIP rows, and a
          * slightly taller header (32 DIP) gives the column labels room to
          * breathe. ui_apply_list_metrics() is re-run on WM_DPICHANGED. */
@@ -2862,8 +3074,6 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             HFONT hf = g_player.hFont ? g_player.hFont
                                       : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
             SendMessageW(g_hHeader, WM_SETFONT, (WPARAM)hf, TRUE);
-            g_hdr_orig_proc = (WNDPROC)SetWindowLongPtrW(g_hHeader, GWLP_WNDPROC,
-                                    (LONG_PTR)header_subclass_proc);
         }
         ui_apply_list_metrics();
 
@@ -2942,12 +3152,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_player.lbl_status[255] = 0;
 
         g_player.volume = 75;
-        {
-            wchar_t lbl[32];
-            _snwprintf(lbl, 32, L_init->l_volume, 75);
-            lbl[31] = 0;
-            SetWindowTextW(g_player.hLblVol, lbl);
-        }
+        SetWindowTextW(g_player.hLblVol, L"75%");
 
         ui_set_font_for_dpi(g_player.dpi);
         ui_layout();
@@ -2972,6 +3177,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
         }
 
+        ui_tooltip_create();
         SetTimer(hwnd, TIMER_ID_POSITION, TIMER_INTERVAL_MS, NULL);
         return 0;
     }
@@ -3102,10 +3308,11 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         int radius = h / 2;
         draw_round_rect(dis->hDC, rc.left, rc.top, w, h, radius, fill, edge);
 
-        /* Text: icon glyph + label, centred as one unit. The MDL2 icon
-         * makes transport readable in every language; the text keeps the
-         * five i18n packs visible. Played from cached fonts, no GDI
-         * allocation in this path. */
+        /* Text/icon: the width was measured per language so every button
+         * keeps its MDL2 glyph as well as its label. In the narrow layout the
+         * three secondary transport buttons become icon-only together, the
+         * mode pill uses its short label, and the primary play/pause button
+         * always keeps both glyph and label. */
         wchar_t label[64];
         int n = GetWindowTextW(dis->hwndItem, label, 64);
         HFONT f = (is_primary && g_player.hFontBold) ? g_player.hFontBold
@@ -3127,12 +3334,28 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             LeaveCriticalSection(&g_player.cs);
             glyph = (md == MODE_SINGLE_LOOP) ? L'\xE8ED'
                   : (md == MODE_SHUFFLE)     ? L'\xE8B1' : L'\xE8EE';
+            if (g_player.compact_mode) {
+                const wchar_t *ms = mode_label_short(md);
+                wcsncpy(label, ms, 63);
+                label[63] = 0;
+                n = (int)wcslen(label);
+            }
         }
+        int icon_only = (!is_primary && g_player.compact_btn &&
+                         (dis->CtlID == IDC_BTN_PREV ||
+                          dis->CtlID == IDC_BTN_STOP ||
+                          dis->CtlID == IDC_BTN_NEXT));
+
         SetBkMode(dis->hDC, TRANSPARENT);
         SetTextColor(dis->hDC, text);
         RECT tr = rc;
         if (is_press) { tr.left += 1; tr.top += 1; }
-        if (glyph && g_player.hFontIcon && n > 0) {
+        if (icon_only && glyph && g_player.hFontIcon) {
+            HFONT og = (HFONT)SelectObject(dis->hDC, g_player.hFontIcon);
+            DrawTextW(dis->hDC, &glyph, 1, &tr,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dis->hDC, og);
+        } else if (glyph && g_player.hFontIcon && n > 0) {
             HFONT fi = g_player.hFontIcon;
             SIZE tsz = { 0, 0 }, gsz = { 0, 0 };
             HDC mdc = CreateCompatibleDC(dis->hDC);
@@ -3146,28 +3369,27 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 int gap = DPIX(6);
                 int total = gsz.cx + gap + tsz.cx;
                 if (total > w - DPIX(8)) {
-                    /* Too tight for glyph+label (e.g. shrunk mode pill):
-                     * fall back to centred text so the i18n label and the
-                     * mode state stay readable. */
+                    /* Defensive fallback if a font substitution is unusually
+                     * wide: keep the label readable. */
                     HFONT oo = (HFONT)SelectObject(dis->hDC, f);
                     DrawTextW(dis->hDC, label, n, &tr,
                               DT_CENTER | DT_VCENTER | DT_SINGLELINE |
                               DT_END_ELLIPSIS);
                     SelectObject(dis->hDC, oo);
                 } else {
-                int bx = rc.left + (w - total) / 2;
-                if (bx < rc.left + DPIX(6)) bx = rc.left + DPIX(6);
-                RECT gr2 = { bx, tr.top, bx + gsz.cx, tr.bottom };
-                HFONT og = (HFONT)SelectObject(dis->hDC, fi);
-                DrawTextW(dis->hDC, &glyph, 1, &gr2,
-                          DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dis->hDC, og);
-                tr.left = bx + gsz.cx + gap;
-                HFONT oo = (HFONT)SelectObject(dis->hDC, f);
-                DrawTextW(dis->hDC, label, n, &tr,
-                          DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                          DT_END_ELLIPSIS);
-                SelectObject(dis->hDC, oo);
+                    int bx = rc.left + (w - total) / 2;
+                    if (bx < rc.left + DPIX(6)) bx = rc.left + DPIX(6);
+                    RECT gr2 = { bx, tr.top, bx + gsz.cx, tr.bottom };
+                    HFONT og = (HFONT)SelectObject(dis->hDC, fi);
+                    DrawTextW(dis->hDC, &glyph, 1, &gr2,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(dis->hDC, og);
+                    tr.left = bx + gsz.cx + gap;
+                    HFONT oo = (HFONT)SelectObject(dis->hDC, f);
+                    DrawTextW(dis->hDC, label, n, &tr,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                              DT_END_ELLIPSIS);
+                    SelectObject(dis->hDC, oo);
                 }
             } else {
                 HFONT oldF = (HFONT)SelectObject(dis->hDC, f);
@@ -3266,6 +3488,7 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
          * issues a single consolidated invalidation at the end, so a resize
          * drag pays one paint pass instead of one per child control. */
         if (wParam != SIZE_MINIMIZED) {
+            ui_tooltip_hide();
             ui_layout();
         }
         return 0;
@@ -3382,11 +3605,31 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case IDM_FILE_EXIT:
             DestroyWindow(hwnd);
             break;
-        case IDM_HELP_ABOUT:
-            MessageBoxW(hwnd,
-                L->d_about_content,
-                L->d_about_title, MB_OK | MB_ICONINFORMATION);
+        case IDM_HELP_ABOUT: {
+            /* Task Dialog (comctl32 v6) gives a modern, flat About box with
+             * the application icon instead of a stock MessageBox. */
+            HINSTANCE hInst = GetModuleHandleW(NULL);
+            HICON hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                           IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                           GetSystemMetrics(SM_CYICON), 0);
+            TASKDIALOGCONFIG tdc;
+            memset(&tdc, 0, sizeof(tdc));
+            tdc.cbSize             = sizeof(tdc);
+            tdc.hwndParent         = hwnd;
+            tdc.hInstance          = hInst;
+            tdc.dwFlags            = TDF_ALLOW_DIALOG_CANCELLATION |
+                                     (hIcon ? TDF_USE_HICON_MAIN : 0);
+            tdc.hMainIcon          = hIcon;
+            tdc.pszWindowTitle     = L->d_about_title;
+            tdc.pszMainInstruction = L"CPlayer";
+            tdc.pszContent         = L->d_about_content;
+            tdc.dwCommonButtons    = TDCBF_OK_BUTTON;
+            if (FAILED(TaskDialogIndirect(&tdc, NULL, NULL, NULL)))
+                MessageBoxW(hwnd, L->d_about_content, L->d_about_title,
+                            MB_OK | MB_ICONINFORMATION);
+            if (hIcon) DestroyIcon(hIcon);
             break;
+        }
         default:
             if (id >= IDM_LANG_FIRST && id < IDM_LANG_FIRST + LANG_COUNT) {
                 int idx = (int)(id - IDM_LANG_FIRST);
@@ -3449,10 +3692,9 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         } else if (hBar == g_player.hVolume) {
             int pos = (int)SendMessageW(g_player.hVolume, TBM_GETPOS, 0, 0);
             player_set_volume(pos);
-            const LangStrings *L = ui_lang();
-            wchar_t lbl[32];
-            _snwprintf(lbl, 32, L->l_volume, pos);
-            lbl[31] = 0;
+            wchar_t lbl[16];
+            _snwprintf(lbl, 16, L"%d%%", pos);
+            lbl[15] = 0;
             SetWindowTextW(g_player.hLblVol, lbl);
         }
         return 0;
@@ -3497,62 +3739,8 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 playlist_row_view(i, &v, nb, 256);
 
                 static wchar_t cell[7][64];  /* one buf per column */
-                wchar_t *buf = cell[c];
-
-                switch (c) {
-                case 0:  /* 标题 — prefer title tag, fall back to filename. */
-                    pdi->item.pszText = (wchar_t *)v.title;
-                    break;
-                case 1:  /* 艺术家 — show dash if missing. */
-                    pdi->item.pszText = (wchar_t *)v.artist;
-                    break;
-                case 2:  /* 专辑 — show dash if missing. */
-                    pdi->item.pszText = (wchar_t *)v.album;
-                    break;
-                case 3:  /* 时长 — format seconds to M:SS / H:MM:SS; show dash while untagged. */
-                    if (v.duration > 0) {
-                        ui_format_time(v.duration, buf, 64);
-                        pdi->item.pszText = buf;
-                    } else {
-                        pdi->item.pszText = L"--:--";
-                    }
-                    break;
-                case 4:  /* 比特率 — append "kbps" suffix; show dash if unknown. */
-                    if (v.bitrate > 0) {
-                        _snwprintf(buf, 64, L"%d kbps", v.bitrate);
-                        buf[63] = 0;
-                        pdi->item.pszText = buf;
-                    } else {
-                        pdi->item.pszText = L"-";
-                    }
-                    break;
-                case 5:  /* 格式 — map internal format enum to display string. */
-                    switch (v.format) {
-                    case 1:  pdi->item.pszText = L"MP3";  break;
-                    case 2:  pdi->item.pszText = L"FLAC"; break;
-                    case 3:  pdi->item.pszText = L"WAV";  break;
-                    case 4:  pdi->item.pszText = L"OGG";  break;
-                    default: pdi->item.pszText = L"?";    break;
-                    }
-                    break;
-                case 6:  /* 大小 — show KB (< 1 MB) or MB, auto-choice. */
-                    if (v.file_size > 0) {
-                        if (v.file_size < (uint64_t)1024 * 1024)
-                            _snwprintf(buf, 64, L"%.1f KB",
-                                       (double)v.file_size / 1024.0);
-                        else
-                            _snwprintf(buf, 64, L"%.1f MB",
-                                       (double)v.file_size / 1048576.0);
-                        buf[63] = 0;
-                        pdi->item.pszText = buf;
-                    } else {
-                        pdi->item.pszText = L"-";
-                    }
-                    break;
-                default:
-                    pdi->item.pszText = L"";
-                    break;
-                }
+                pdi->item.pszText = (wchar_t *)ui_row_cell_text(
+                    &v, c, cell[c], 64);
             }
             else if (nmh->code == LVN_ODCACHEHINT) {
                 /* The control is about to show this index range: prefetch its
@@ -3596,6 +3784,13 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_TIMER:
+        if (wParam == TIMER_ID_TOOLTIP) {
+            KillTimer(hwnd, TIMER_ID_TOOLTIP);
+            if (g_player.hover_row >= 0 && g_player.hover_row < g_playlist.count &&
+                GetForegroundWindow() == hwnd)
+                ui_tooltip_show_row(g_player.hover_row);
+            return 0;
+        }
         if (wParam == TIMER_ID_IMPORT) {
             /* Drive one bounded slice of the pending import. Refresh the list
              * count periodically (not every tick) so rows appear live without
@@ -3625,8 +3820,10 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         }
-        if (wParam == TIMER_ID_POSITION)
+        if (wParam == TIMER_ID_POSITION) {
             ui_update_position();
+            ui_tooltip_validate();
+        }
         return 0;
 
     /* ---- Worker-thread notifications ---- */
@@ -3694,6 +3891,11 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) == WA_INACTIVE)
+            ui_tooltip_hide();
+        break;
+
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
@@ -3701,6 +3903,11 @@ LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_ID_POSITION);
         KillTimer(hwnd, TIMER_ID_IMPORT);
+        ui_tooltip_hide();
+        if (g_hTooltip) {
+            DestroyWindow(g_hTooltip);
+            g_hTooltip = NULL;
+        }
         /* Release every GDI object this file owns: the four DPI fonts plus
          * the empty-state icon face, the shape caches, and the row-height
          * image list (the ListView never took ownership of it). The process
@@ -3817,17 +4024,9 @@ void ui_refresh_language(void)
     /* Update status. */
     ui_update_state_controls();
 
-    /* Update volume label. */
-    {
-        int vol;
-        EnterCriticalSection(&g_player.cs);
-        vol = g_player.volume;
-        LeaveCriticalSection(&g_player.cs);
-        wchar_t lbl[32];
-        _snwprintf(lbl, 32, L->l_volume, vol);
-        lbl[31] = 0;
-        SetWindowTextW(g_player.hLblVol, lbl);
-    }
+    /* The volume label is language-neutral ("75%"), so it does not need an
+     * update here; ui_repaint() (via ui_update_state_controls below) already
+     * repaints it with the new DPI/language state. */
 
     /* Update ListView column headers to match the new language.
      * Unlike the creation path (which inserts in reverse), here we
@@ -3848,6 +4047,10 @@ void ui_refresh_language(void)
             }
         }
     }
+
+    /* Button widths and column floors depend on the label text width; re-run
+     * the layout now that the new language's strings are active. */
+    ui_layout();
 }
 
 /* ---- Window creation -------------------------------------------------- */
@@ -3863,7 +4066,16 @@ HWND ui_create_main(HINSTANCE hInst, int nCmdShow)
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = NULL;   /* painted explicitly in WM_ERASEBKGND */
     wc.lpszClassName = MAIN_CLASS_NAME;
-    wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
+    HICON hIconBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                       IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                       GetSystemMetrics(SM_CYICON), 0);
+    HICON hIconSm  = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                       IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                       GetSystemMetrics(SM_CYSMICON), 0);
+    if (!hIconBig)  hIconBig  = LoadIconW(NULL, IDI_APPLICATION);
+    if (!hIconSm)   hIconSm   = LoadIconW(NULL, IDI_APPLICATION);
+    wc.hIcon         = hIconBig;
+    wc.hIconSm       = hIconSm;
     if (!RegisterClassExW(&wc)) {
         MessageBoxW(NULL, L_init->d_reg_failed, L_init->d_err_title, MB_ICONERROR);
         return NULL;

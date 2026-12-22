@@ -56,6 +56,9 @@
  * bounded time slices on the UI thread so the window never freezes). */
 #define TIMER_ID_IMPORT     1002
 #define IMPORT_SLICE_MS     12
+/* One-shot timer that shows the row tooltip after the pointer dwells on a row. */
+#define TIMER_ID_TOOLTIP    1003
+#define TOOLTIP_DELAY_MS    550
 
 /* ---- Player state machine -------------------------------------------- */
 /* Tracks whether the player is stopped, actively decoding+outputting, or
@@ -226,6 +229,8 @@ typedef struct {
     HFONT hFontIcon;               /* Segoe MDL2 Assets, for glyph icons     */
     int  hover_btn;                /* control id the mouse is over, 0 if none */
     int  hover_row;                /* list row under the cursor, -1 if none  */
+    int  compact_btn;              /* narrow layout: prev/stop/next icon-only */
+    int  compact_mode;             /* narrow layout: mode button short label */
     int  seeking;                  /* 1 while the user drags the progress bar */
     int  lang;                     /* LANG_ZH / LANG_EN / LANG_ES / LANG_FR / LANG_JA */
 } Player;

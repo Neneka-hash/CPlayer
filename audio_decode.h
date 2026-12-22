@@ -24,7 +24,6 @@ int detect_format(const wchar_t *path);
  * accessors below). */
 Decoder *decoder_open(const wchar_t *path);
 
-int      decoder_channels(Decoder *d);    /* source channel count            */
 int      decoder_rate(Decoder *d);         /* source sample rate              */
 uint64_t decoder_total_frames(Decoder *d); /* total stereo frames             */
 

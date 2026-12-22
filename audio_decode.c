@@ -29,14 +29,16 @@
 #include "dr_flac.h"
 #define DR_WAV_IMPLEMENTATION
 #include "dr_wav.h"
-/* Disable minimp3's SSE2 SIMD path and use the scalar fallback. The scalar
- * path is smaller code (no extra SIMD routines — measured 512 bytes smaller
- * than the SIMD build on x64) and still fast enough for real-time MP3 decode;
- * this is a size-driven choice, not a correctness one. */
-#define MINIMP3_NO_SIMD
+/* minimp3's SSE2/NEON path is used when available. With the current library
+ * the SIMD build is both faster and ~512 bytes smaller than forcing
+ * MINIMP3_NO_SIMD, so the old scalar-only size workaround is gone. */
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_NO_STDIO          /* we feed mp3dec_ex via callbacks */
 #include "minimp3_ex.h"
+/* We only use stb_vorbis' file/pull API; drop the pushdata and comment APIs
+ * (comments are parsed by tag_reader.c) to keep the binary smaller. */
+#define STB_VORBIS_NO_PUSHDATA_API
+#define STB_VORBIS_NO_COMMENTS
 /* minimp3 and stb_vorbis both define a static get_bits(); rename stb_vorbis's
  * copy via the preprocessor so both can live in this TU. */
 #define get_bits stb_vorbis_get_bits
@@ -59,7 +61,6 @@ struct Decoder {
 
     FILE         *file;         /* MP3 streaming FILE*; NULL for others      */
     short        *scratch;      /* native int16 buffer used as downmix source*/
-    int           scratch_capacity; /* in samples (frames * channels)       */
 };
 
 
@@ -125,11 +126,9 @@ static Decoder *decoder_open_mp3(const wchar_t *path)
      * pass over the file) so total duration and seeking are precise. The
      * file is still read in 128 KB chunks, never loaded whole. */
     if (mp3dec_ex_open_cb(ex, &d->mp3_io, MP3D_SEEK_TO_SAMPLE) != 0) {
-        /* minimp3_ex's open_cb returns early on error without releasing its
-         * own 128 KB I/O buffer or a partially built sample index, so the
-         * close call is what actually frees them. It is a no-op on the paths
-         * that failed before allocating, and it never touches our FILE*. */
-        mp3dec_ex_close(ex);
+        /* minimp3_ex frees its I/O buffer and partial index itself on a
+         * failed open_cb (and zeroes the struct if it closes), so there is
+         * nothing left to release here besides our own allocations. */
         free(ex); fclose(f); free(d);
         return NULL;
     }
@@ -195,7 +194,8 @@ static Decoder *decoder_open_ogg(const wchar_t *path)
     d->format      = FMT_OGG;
     d->channels    = info.channels ? info.channels : 2;
     d->sample_rate = (int)info.sample_rate;
-    d->total_frames = (uint64_t)stb_vorbis_stream_length_in_samples(v);
+    stb_vorbis_int64 total = stb_vorbis_stream_length_in_samples64(v);
+    d->total_frames = total > 0 ? (uint64_t)total : 0;
     return d;
 }
 
@@ -216,8 +216,8 @@ Decoder *decoder_open(const wchar_t *path)
 
     /* Allocate the native int16 scratch buffer once: BUFFER_FRAMES frames
      * times source channels. Used by decoder_read as the downmix source. */
-    d->scratch_capacity = BUFFER_FRAMES * d->channels;
-    d->scratch = (short *)malloc((size_t)d->scratch_capacity * sizeof(short));
+    size_t scratch_capacity = (size_t)BUFFER_FRAMES * (size_t)d->channels;
+    d->scratch = (short *)malloc(scratch_capacity * sizeof(short));
     if (!d->scratch) { decoder_close(d); return NULL; }
     return d;
 }
@@ -227,8 +227,6 @@ Decoder *decoder_open(const wchar_t *path)
 /*  Accessors                                                             */
 /* ====================================================================== */
 
-/* Return the source channel count (0 if decoder is NULL). */
-int      decoder_channels(Decoder *d)      { return d ? d->channels : 0; }
 /* Return the source sample rate (0 if decoder is NULL). */
 int      decoder_rate(Decoder *d)          { return d ? d->sample_rate : 0; }
 /* Return the total number of stereo-output frames (0 if decoder is NULL). */
@@ -340,12 +338,9 @@ int decoder_seek(Decoder *d, uint64_t frame)
         return drflac_seek_to_pcm_frame(d->flac, (drflac_uint64)frame);
     case FMT_WAV:
         return drwav_seek_to_pcm_frame(d->wav, (drwav_uint64)frame);
-    case FMT_OGG: {
-        /* stb_vorbis takes a 32-bit sample number: clamp rather than
-         * silently wrap for absurd (>4G frame) seeks. */
-        if (frame > 0xFFFFFFFFu) return 0;
-        return stb_vorbis_seek(d->ogg, (unsigned int)frame);
-    }
+    case FMT_OGG:
+        /* The 64-bit API avoids the old 32-bit (~27 h @ 44.1 kHz) limit. */
+        return stb_vorbis_seek64(d->ogg, (stb_vorbis_int64)frame);
     default:
         return 0;
     }

@@ -29,13 +29,6 @@
 #define IDC_LBL_VOL     109
 #define IDC_LBL_STATUS  110
 
-/* Modern themed UI primitives (GDI, anti-aliased via off-screen DIB).
- * All of these are internal to win32_ui.c but declared here so the design
- * tokens are visible in one place. */
-#define UI_RADIUS_BTN   6       /* rounded corners for secondary buttons  */
-#define UI_RADIUS_PILL  15      /* fully-rounded pill buttons/status chip  */
-#define UI_RADIUS_CARD  10      /* playlist card corner radius             */
-
 /* Menu command ids. */
 #define IDM_FILE_ADD_FILES     2001
 #define IDM_FILE_ADD_FOLDER    2002

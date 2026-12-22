@@ -91,9 +91,6 @@ int  playlist_add_file(const wchar_t *path);
  * the file is unsupported or already present. */
 int  playlist_add_file_fast(const wchar_t *path);
 
-/* Index of a path already in the list (case-insensitive), or -1. */
-int  playlist_find(const wchar_t *path);
-
 /* ---- Chunked import --------------------------------------------------- *
  * A drop of 100k files must not freeze the UI, so folder walks and M3U
  * loads run as a session driven by playlist_import_step() from a UI timer.
@@ -129,13 +126,9 @@ void playlist_import_abort(void);
 
 /* ---- Removing -------------------------------------------------------- */
 
-/* Remove several entries in one compaction pass. `indices` must be sorted
- * ascending; out-of-range values are ignored. Far cheaper than repeated
- * playlist_remove_at() for large batches. */
+/* Remove several entries in one compaction pass. Out-of-range values are
+ * ignored. This is the batch primitive used by every removal path. */
 void playlist_remove_indices(const int *indices, int n);
-
-/* Remove the entry at index. Safe no-op if out of range. */
-void playlist_remove_at(int index);
 
 /* Remove every entry. */
 void playlist_clear(void);
